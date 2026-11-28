@@ -1,0 +1,4 @@
+# pairs whose FF++ videos were encoded with a different x264 thread count than min(15, height/32) (re-built on another machine)
+108_052 19
+204_230 19
+311_387 19

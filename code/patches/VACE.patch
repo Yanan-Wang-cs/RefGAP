@@ -1,0 +1,489 @@
+diff --git a/vace/directswap_swap_generation.py b/vace/directswap_swap_generation.py
+new file mode 100644
+index 0000000..1bc789c
+--- /dev/null
++++ b/vace/directswap_swap_generation.py
+@@ -0,0 +1,194 @@
++# -*- coding: utf-8 -*-
++# Batch VACE swap_anything over directswap human_check/test data.
++# Each process is one data-parallel shard pinned to a single visible GPU.
++#   src_video = vace_input/<name>.mp4
++#   src_mask  = vace_mask/<name>.mp4
++#   src_ref   = vace_ref/<name>.jpg
++#   prompt    = fixed "A person is talking in the real world"
++# Only the generated result video is written to --out_dir/<name>.mp4
++
++import argparse
++import logging
++import os, json
++import sys
++import glob
++import warnings
++
++warnings.filterwarnings('ignore')
++
++import torch
++import torch.distributed as dist
++
++from wan.utils.utils import cache_video
++from models.wan import WanVace
++from models.wan.configs import WAN_CONFIGS, SIZE_CONFIGS
++
++
++def _init_logging():
++    logging.basicConfig(
++        level=logging.INFO,
++        format="[%(asctime)s] %(levelname)s: %(message)s",
++        handlers=[logging.StreamHandler(stream=sys.stdout)])
++
++
++def get_parser():
++    p = argparse.ArgumentParser(description="Batch VACE swap_anything generation")
++    p.add_argument("--input_dir", required=True)
++    p.add_argument("--mask_dir", required=True)
++    p.add_argument("--ref_dir", required=True)
++    p.add_argument("--out_dir", required=True)
++    p.add_argument("--prompt", default="A person is talking in the real world")
++    p.add_argument("--prompt_json", default=None, help="可选: {name: prompt} 逐条 prompt (视频物体替换用), 缺省用 --prompt")
++    p.add_argument("--model_name", default="vace-14B", choices=list(WAN_CONFIGS.keys()))
++    p.add_argument("--ckpt_dir", default="models/Wan2.1-VACE-14B")
++    p.add_argument("--size", default="480p", choices=list(SIZE_CONFIGS.keys()))
++    p.add_argument("--frame_num", type=int, default=121, help="must be 4n+1")
++    p.add_argument("--frame_num_auto", action="store_true",
++                   help="逐条按输入视频的**实际帧数**跑(向下取到最近的 4n+1), 上限 --frame_num。"
++                        "素材长短不一时(heser 只有 17 帧, 却按 121 跑)能省掉大量无谓计算。")
++    p.add_argument("--sample_steps", type=int, default=30)
++    p.add_argument("--sample_shift", type=float, default=16.0)
++    p.add_argument("--sample_solver", default="unipc")
++    p.add_argument("--sample_guide_scale", type=float, default=5.0)
++    p.add_argument("--base_seed", type=int, default=2025)
++    p.add_argument("--offload_model", action="store_true", default=False)
++    p.add_argument("--t5_fsdp", action="store_true", default=False)
++    p.add_argument("--dit_fsdp", action="store_true", default=False)
++    p.add_argument("--t5_cpu", action="store_true", default=False)
++    p.add_argument("--list", default=None,
++                   help="optional text file of clip stems (one per line); restrict to these")
++    p.add_argument("--num_shards", type=int, default=1)
++    p.add_argument("--shard_index", type=int, default=0)
++    p.add_argument("--skip_existing", action="store_true", default=False)
++    return p
++
++
++def build_process_list(args):
++    allowed = None
++    if args.list:
++        with open(args.list) as f:
++            allowed = {os.path.splitext(l.strip())[0] for l in f if l.strip()}
++    inputs = sorted(glob.glob(os.path.join(args.input_dir, "*.mp4")))
++    items = []
++    for i, vid in enumerate(inputs):
++        if i % args.num_shards != args.shard_index:
++            continue
++        name = os.path.splitext(os.path.basename(vid))[0]
++        if allowed is not None and name not in allowed:
++            continue
++        mask = os.path.join(args.mask_dir, name + ".mp4")
++        ref = os.path.join(args.ref_dir, name + ".jpg")
++        out = os.path.join(args.out_dir, name + ".mp4")
++        if not os.path.exists(mask):
++            logging.warning(f"missing mask for {name}, skip")
++            continue
++        if not os.path.exists(ref):
++            logging.warning(f"missing ref for {name}, skip")
++            continue
++        if args.skip_existing and os.path.exists(out):
++            continue
++        items.append((name, vid, mask, ref, out))
++    return items
++
++
++def main():
++    args = get_parser().parse_args()
++    _init_logging()
++    os.makedirs(args.out_dir, exist_ok=True)
++
++    rank = int(os.getenv("RANK", 0))
++    world_size = int(os.getenv("WORLD_SIZE", 1))
++    local_rank = int(os.getenv("LOCAL_RANK", 0))
++    device = local_rank
++    if world_size > 1:
++        torch.cuda.set_device(local_rank)
++        dist.init_process_group(backend="nccl", init_method="env://", rank=rank, world_size=world_size)
++    if rank != 0:
++        logging.getLogger().setLevel(logging.ERROR)
++
++    process_list = build_process_list(args)
++    if rank == 0:
++        logging.info(f"shard {args.shard_index}/{args.num_shards}: {len(process_list)} clips to generate (world_size={world_size})")
++    if not process_list:
++        if rank == 0:
++            logging.info("nothing to do")
++        if world_size > 1:
++            dist.destroy_process_group()
++        return
++
++    cfg = WAN_CONFIGS[args.model_name]
++    if rank == 0:
++        logging.info("Creating WanVace pipeline ...")
++    wan_vace = WanVace(
++        config=cfg,
++        checkpoint_dir=args.ckpt_dir,
++        device_id=device,
++        rank=rank,
++        t5_fsdp=args.t5_fsdp,
++        dit_fsdp=args.dit_fsdp,
++        use_usp=False,
++        t5_cpu=args.t5_cpu,
++    )
++    if os.environ.get("VACE_STEER", "").strip():
++        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++        import vace_steer
++        vace_steer.install(wan_vace.model)
++
++    _PJ = json.load(open(args.prompt_json)) if args.prompt_json else {}
++    done = 0
++    for name, vid, mask, ref, out in process_list:
++        if args.skip_existing and (os.path.exists(out) or (os.path.exists(out + ".tmp.mp4") and __import__("time").time() - os.path.getmtime(out + ".tmp.mp4") < 1800)):
++            continue   # 运行时跳过: 其他 lane 已生成/正在生成 (动态加 lane 用)
++        try:
++            fn = args.frame_num
++            if args.frame_num_auto:
++                import cv2 as _cv2
++                _c = _cv2.VideoCapture(vid)
++                _n = int(_c.get(_cv2.CAP_PROP_FRAME_COUNT)); _c.release()
++                # 向下取到最近的 4n+1, 并夹在 [5, --frame_num] 内
++                fn = max(5, min(args.frame_num, (max(_n, 5) - 1) // 4 * 4 + 1))
++            if os.environ.get("VACE_STEER", "").strip():
++                _rm = os.path.join(os.environ.get("VACE_REF_MASK_DIR", os.path.join(os.path.dirname(args.ref_dir.rstrip('/')), 'ref_head_mask')), name + ".png")
++                vace_steer.begin_clip(name); os.environ["VACE_STEER_REF_MASK"] = _rm
++            src_video, src_mask, src_ref_images = wan_vace.prepare_source(
++                [vid], [mask], [[ref]], fn, SIZE_CONFIGS[args.size], device)
++            video = wan_vace.generate(
++                _PJ.get(name, args.prompt),
++                src_video,
++                src_mask,
++                src_ref_images,
++                size=SIZE_CONFIGS[args.size],
++                frame_num=fn,
++                shift=args.sample_shift,
++                sample_solver=args.sample_solver,
++                sampling_steps=args.sample_steps,
++                guide_scale=args.sample_guide_scale,
++                seed=args.base_seed,
++                offload_model=args.offload_model)
++            if rank == 0 and os.environ.get("VACE_RAM", "").strip():
++                import ram_common as _rc; _rc.dump(os.path.join(args.out_dir, "ram", name + ".json"), {"stem": name})
++            if rank == 0:
++                tmp = out + ".tmp.mp4"
++                cache_video(
++                    tensor=video[None],
++                    save_file=tmp,
++                    fps=cfg.sample_fps,
++                    nrow=1,
++                    normalize=True,
++                    value_range=(-1, 1))
++                os.replace(tmp, out)
++                if os.environ.get("VACE_STEER", "").strip(): vace_steer.flush_diag()
++                done += 1
++                logging.info(f"[{args.shard_index}] {done}/{len(process_list)} saved {out}")
++        except Exception as e:
++            if rank == 0:
++                logging.error(f"[{args.shard_index}] FAILED {name}: {e}")
++            continue
++    if rank == 0:
++        logging.info(f"shard {args.shard_index} finished: {done}/{len(process_list)}")
++    if world_size > 1:
++        dist.destroy_process_group()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/vace/models/wan/wan_vace.py b/vace/models/wan/wan_vace.py
+index d388c50..358c3c7 100644
+--- a/vace/models/wan/wan_vace.py
++++ b/vace/models/wan/wan_vace.py
+@@ -355,6 +355,10 @@ class WanVace(WanT2V):
+         seq_len = math.ceil((target_shape[2] * target_shape[3]) /
+                             (self.patch_size[1] * self.patch_size[2]) *
+                             target_shape[1] / self.sp_size) * self.sp_size
++        if os.environ.get("VACE_STEER", "").strip():   # RefGAP: latent mask -> token-level query mask
++            import vace_steer as _vs
++            _nref = len(input_ref_images[0]) if (input_ref_images and input_ref_images[0] is not None) else 0
++            _vs.set_query_mask(m0[0], _nref, self.patch_size, seq_len, self.device, ref_mask_path=os.environ.get('VACE_STEER_REF_MASK'))
+ 
+         @contextmanager
+         def noop_no_sync():
+diff --git a/vace/vace_steer.py b/vace/vace_steer.py
+new file mode 100644
+index 0000000..210f7af
+--- /dev/null
++++ b/vace/vace_steer.py
+@@ -0,0 +1,268 @@
++# -*- coding: utf-8 -*-
++"""Reference-Attention Steering for Wan-VACE (实验 hook, 不改权重). v2: + tau 目标质量引导 / kmask key 侧区域化 / diag ρ 诊断.
++
++VACE 把 ref 图作为前置 latent 帧拼进序列, 主干自注意力对 [ref 帧 token, 视频帧 token] 全序列做 flash_attention.
++两次 flash-attn 拿 LSE 合并 (不需要 [L×L] attn_mask):
++    out = w1·attn(q, K_rest) + w2·attn(q, K_ref),  w1 = exp(lse1 − lse), w2 = exp(lse2 + b − lse), lse = logaddexp(lse1, lse2 + b)
++    ρ = sigmoid(lse2 − lse1) 即该 query 对 K_ref 的注意力质量 (b=0 时).
++环境变量 VACE_STEER="b,layers,mode[,key=val ...]":
++    layers = all | 15-29 | 3;7;11 ; mode = head(mask 内 query) | all(全部视频 query)
++    tau=<f>     目标质量引导: 对每个编辑区 query/head, b_q = clip(logit(tau) − logit(ρ), taumin, bmax). 设了 tau 则 b 被忽略.
++    taumin=<f>  b_q 下限 (默认 0: 只推高不压低); bmax=<f> 上限 (默认 8)
++    kmask=1     K_ref 只取 ref 头区 token (ref_head_mask), ref 非头区 token 并入 K_rest
++    diag=<dir>  每条 clip 落一个 json: 每层每次调用的 ρ 统计 (编辑区 / 非编辑区视频 query, 逐 head)
++"""
++import os, json
++import torch
++from flash_attn import flash_attn_func
++from wan.modules.model import rope_apply
++_RAM_ON = bool(os.environ.get("VACE_RAM", "").strip())   # RAM 诊断(与 v2 的 diag 并存)
++if _RAM_ON:
++    import ram_common  # optional attention-mass diagnostics (not needed for RefGAP)
++
++_S = {"cfg": None, "q": None, "ref_len": 0, "layer": None, "installed": False,
++      "kv": {}, "khead": None, "diag": None, "diag_dir": None, "name": None}
++
++
++def parse_cfg(txt):
++    parts = [p.strip() for p in txt.split(",")]
++    pos = [p for p in parts if "=" not in p]; kv = dict(p.split("=", 1) for p in parts if "=" in p)
++    b, layers, mode = (pos + ["all", "head"])[:3]
++    b = float(b)
++    if layers in ("all", "auto"):
++        ls = set(range(200))
++    elif "-" in layers:
++        a_, b_ = layers.split("-"); ls = set(range(int(a_), int(b_) + 1))
++    else:
++        ls = set(int(x) for x in layers.split(";") if x)
++    _S["kv"] = {"tau": float(kv["tau"]) if "tau" in kv else None, "taumin": float(kv.get("taumin", 0.0)),
++                "bmax": float(kv.get("bmax", 8.0)), "kmask": int(kv.get("kmask", 0)), "diag": kv.get("diag"), "tmode": kv.get("tmode", "query"), "auto": layers == "auto", "autothr": float(kv.get("autothr", 1.5)), "gamma": float(kv.get("gamma", 0.4)), "oscale": float(kv.get("oscale", 1.0)), "inscale": float(kv.get("inscale", 1.0)), "rneg": float(kv.get("rneg", 0.0)), "cfix": float(kv["cfix"]) if "cfix" in kv else None,
++                "tend": int(kv["tend"]) if "tend" in kv else None,
++                "tstart": float(kv["tstart"]) if "tstart" in kv else None,   # tstart=<sigma>: 只在 sigma<=tstart 的步加偏置 (跳过高噪早期步; sigma 由 model.forward 的 t 捕获)
++                "bdir": kv.get("bdir")}   # bdir=<.pt>: 探针逐头方向 dir[l,h] (mean|dir|=1), 与 tmode=powerlayer 联用: bias = γ·ln(1/ρ_layer)·dir[l,h] (probe-gate 规则 b, 2026-10-28)
++    if _S["kv"]["bdir"]:
++        _bd = torch.load(_S["kv"]["bdir"], map_location="cpu"); _bd = _bd["dir"] if isinstance(_bd, dict) else _bd
++        _S["bdir_t"] = _bd.float(); print(f"[vace_steer] bdir {_S['kv']['bdir']} shape {tuple(_bd.shape)} mean|dir| {float(_bd.float().abs().mean()):.3f}", flush=True)
++    else:
++        _S["bdir_t"] = None
++    return (b, ls, mode.strip())
++
++
++def _letterbox_mask(mask_hw, canvas_hw):
++    """把 ref mask (H0,W0) 按 prepare_source 同样的 fit+居中 规则放到 canvas (H,W) 上."""
++    import torch.nn.functional as F
++    H, W = canvas_hw; h0, w0 = mask_hw.shape
++    s = min(H / h0, W / w0); nh, nw = int(h0 * s), int(w0 * s)
++    r = F.interpolate(mask_hw[None, None].float(), size=(nh, nw), mode="bilinear", align_corners=False)[0, 0]
++    out = torch.zeros(H, W, dtype=torch.float32, device=mask_hw.device)
++    top, left = (H - nh) // 2, (W - nw) // 2
++    out[top:top + nh, left:left + nw] = r
++    return out
++
++
++def set_query_mask(m0, num_ref, patch_size, seq_len, device, ref_mask_path=None):
++    """m0: [64, F', H, W] latent mask(含 ref 帧的零 pad); token 网格 = (F', H/p, W/p), 帧优先展平."""
++    cfg = _S["cfg"]
++    if cfg is None:
++        return
++    _, ps_h, ps_w = patch_size
++    m = (m0 > 0.5).any(0).float()                      # [F', H, W]
++    Hl, Wl = m.shape[-2:]
++    m = torch.nn.functional.max_pool2d(m, kernel_size=(ps_h, ps_w))   # [F', H/p, W/p]
++    Fp, Hp, Wp = m.shape
++    per = Hp * Wp
++    q = torch.zeros(seq_len, dtype=torch.bool, device=device)
++    n = Fp * per
++    if cfg[2] == "all":
++        m = torch.ones_like(m); m[:num_ref] = 0
++    q[:n] = (m.reshape(-1) > 0.5).to(device)
++    q[:num_ref * per] = False                           # ref 帧自身不做 query
++    _S["q"] = q
++    _S["nstep"] = 0                      # 逐条重置采样步计数 (tend 用)
++    _S["ref_len"] = num_ref * per
++    if _RAM_ON: ram_common.reset()
++    _S["nvid"] = n
++    _S["khead"] = None
++    if _S["kv"]["kmask"] and ref_mask_path and os.path.exists(ref_mask_path) and num_ref == 1:
++        import cv2
++        mk = torch.from_numpy((cv2.imread(ref_mask_path, 0) > 127).astype("float32")).to(device)
++        # ref 图先按 prepare_source 规则 letterbox 到像素 canvas (Hl*8, Wl*8), 再落到 token 网格; 比例相同, 直接在 latent 尺度做
++        lb = _letterbox_mask(mk, (Hl, Wl))
++        kh = torch.nn.functional.max_pool2d(lb[None], kernel_size=(ps_h, ps_w))[0] > 0.5    # [Hp, Wp]
++        kh = torch.nn.functional.max_pool2d(kh[None].float(), 3, 1, 1)[0] > 0.5             # 膨胀 1 格
++        _S["khead"] = kh.reshape(-1)
++        print(f"[vace_steer] kmask: ref head tokens {int(_S['khead'].sum())}/{per}", flush=True)
++    elif _S["kv"]["kmask"]:
++        print(f"[vace_steer] kmask requested but no ref mask ({ref_mask_path}); using whole ref", flush=True)
++    _S["diag"] = {} if _S["kv"]["diag"] else None
++    print(f"[vace_steer] cfg={cfg} kv={_S['kv']} ref_tokens={_S['ref_len']} query_tokens={int(q.sum())}/{n} grid=({Fp},{Hp},{Wp})", flush=True)
++
++
++def begin_clip(name):
++    _S["name"] = name
++
++
++def suspend(on: bool):
++    """ref-CFG 的负 ref 分支可选关掉引导(steer=0): 挂起期间 hook 退化为原始 flash-attn, 也不记 diag."""
++    _S["suspend"] = bool(on)
++
++
++def flush_diag():
++    d = _S.get("diag"); dd = _S["kv"].get("diag") if _S["kv"] else None
++    if not d or not dd or not _S["name"]:
++        return
++    os.makedirs(dd, exist_ok=True)
++    out = {"name": _S["name"], "cfg": str(_S["cfg"]), "kv": _S["kv"], "ref_len": _S["ref_len"],
++           "n_query": int(_S["q"].sum()) if _S["q"] is not None else 0, "layers": {str(k): v for k, v in sorted(d.items())}}
++    with open(os.path.join(dd, _S["name"] + ".json"), "w") as f:
++        json.dump(out, f)
++    _S["diag"] = {}
++
++
++def _tau_bias(logit_rho, qm, kv):
++    """tau 目标质量 → 偏置 [B,H,L] (只在 qm 的 query 上非零).
++    tmode=query: 每个 query/head 各自 b = clip(logit(tau) − logit(ρ)); head: 每 head 一个标量 b 使编辑区平均 ρ = tau;
++    layer: 整层一个标量 b. head/layer 用二分求解 (单调), 保留 head 间的结构."""
++    t = kv["tau"]; lo_, hi_ = kv["taumin"], kv["bmax"]; mode = kv.get("tmode", "query")
++    if mode in ("power", "powerlayer"):                      # b = γ·ln(1/ρ): 三主干最佳 b 的经验律 (ρ' ≈ ρ^(1-γ))
++        g = kv.get("gamma", 0.4)
++        if mode == "power":
++            b = g * torch.nn.functional.softplus(-logit_rho)  # ln(1+e^{-x}) = -ln ρ
++        else:
++            rho_m = torch.sigmoid(logit_rho[..., qm]).mean()
++            b = torch.full_like(logit_rho, float(g * torch.log(1.0 / rho_m.clamp(min=1e-6))))
++        return b.clamp(min=lo_, max=hi_) * qm[None, None, :].float()
++    if mode == "query":
++        target = float(torch.log(torch.tensor(t / (1 - t))))
++        return (target - logit_rho).clamp(min=lo_, max=hi_) * qm[None, None, :].float()
++    lr = logit_rho[..., qm]                                   # [B,H,Q]
++    red = (1, 2) if mode == "layer" else (2,)                 # layer: 全部 head 共享; head: 每 head
++    shape = [logit_rho.shape[0], 1, 1] if mode == "layer" else [logit_rho.shape[0], logit_rho.shape[1], 1]
++    lo = torch.full(shape, lo_, device=logit_rho.device); hi = torch.full(shape, hi_, device=logit_rho.device)
++    if float(torch.sigmoid(lr).mean()) >= t and mode == "layer":
++        return torch.zeros_like(logit_rho)
++    for _ in range(20):
++        mid = (lo + hi) / 2
++        m = torch.sigmoid(lr + mid).mean(dim=red, keepdim=True)
++        lo = torch.where(m < t, mid, lo); hi = torch.where(m < t, hi, mid)
++    b = (lo + hi) / 2                                         # [B,1,1] or [B,H,1]
++    return (b * torch.ones_like(logit_rho)) * qm[None, None, :].float()
++
++
++def _steered_self_attn(self, x, seq_lens, grid_sizes, freqs):
++    b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
++    q = self.norm_q(self.q(x)).view(b, s, n, d)
++    k = self.norm_k(self.k(x)).view(b, s, n, d)
++    v = self.v(x).view(b, s, n, d)
++    q = rope_apply(q, grid_sizes, freqs)
++    k = rope_apply(k, grid_sizes, freqs)
++    cfg = _S["cfg"]; kv = _S["kv"]
++    in_layer = cfg is not None and _S["layer"] in cfg[1] and _S["q"] is not None and _S["ref_len"] > 0
++    want_bias = in_layer and (cfg[0] != 0.0 or kv["tau"] is not None or kv.get("tmode") in ("power", "powerlayer") or kv.get("oscale", 1.0) != 1.0 or kv.get("inscale", 1.0) != 1.0 or kv.get("rneg", 0.0) > 0 or kv.get("cfix") is not None)
++    if want_bias and kv.get("tend") is not None and _S.get("nstep", 0) > kv["tend"]: want_bias = False   # 后期步释放: 身份已定, 再推只会糊掉细节
++    if want_bias and kv.get("tstart") is not None and _S.get("sigma") is not None and _S["sigma"] > kv["tstart"]: want_bias = False   # 早期高噪步不推
++    want_diag = _S["diag"] is not None and _S["q"] is not None and _S["ref_len"] > 0
++    active = (want_bias or want_diag) and not _S.get("suspend", False)
++    out_dtype = q.dtype
++    kl = int(seq_lens[0])
++    qb, kb, vb = q.to(torch.bfloat16), k[:, :kl].to(torch.bfloat16), v[:, :kl].to(torch.bfloat16)
++    if not active or b != 1:
++        o = flash_attn_func(qb, kb, vb)
++    else:
++        R = _S["ref_len"]
++        kh = _S["khead"]
++        if kh is not None and kh.numel() == R:
++            k_ref, v_ref = kb[:, :R][:, kh], vb[:, :R][:, kh]
++            k_rest = torch.cat([kb[:, :R][:, ~kh], kb[:, R:]], 1); v_rest = torch.cat([vb[:, :R][:, ~kh], vb[:, R:]], 1)
++        else:
++            k_ref, v_ref, k_rest, v_rest = kb[:, :R], vb[:, :R], kb[:, R:], vb[:, R:]
++        if kv.get("inscale", 1.0) != 1.0: k_ref = k_ref * kv["inscale"]; v_ref = v_ref * kv["inscale"]   # 基线: ref 特征缩放 (JoyAI ×1.25 通路的类比)
++        o1, lse1, _ = flash_attn_func(qb, k_rest, v_rest, return_attn_probs=True)   # o [B,L,H,D], lse [B,H,L]
++        o2, lse2, _ = flash_attn_func(qb, k_ref, v_ref, return_attn_probs=True)
++        lse1 = lse1.float(); lse2 = lse2.float()
++        qm = torch.zeros(s, device=q.device, dtype=torch.bool); qm[:_S["q"].numel()] = _S["q"][:s]
++        logit_rho = lse2 - lse1                                   # [B,H,L]  ρ = sigmoid(logit_rho)
++        if want_diag:
++            rho = torch.sigmoid(logit_rho[0])                    # [H,L]
++            nv = _S.get("nvid", s)
++            vm = torch.zeros(s, device=q.device, dtype=torch.bool); vm[R:nv] = True
++            rest_m = vm & ~qm
++            ent = _S["diag"].setdefault(_S["layer"], {"edit": [], "rest": [], "edit_heads": [], "bias": []})
++            ent["edit"].append(float(rho[:, qm].mean())); ent["rest"].append(float(rho[:, rest_m].mean()) if rest_m.any() else float("nan"))
++            ent["edit_heads"].append([round(float(x), 4) for x in rho[:, qm].mean(1)])
++        if want_bias and kv.get("auto"):                              # layers=auto: 只在模型本来就在读 ref 的层引导 (ρ_edit/ρ_rest > autothr)
++            rho_ = torch.sigmoid(logit_rho[0]); nv_ = _S.get("nvid", s)
++            vm_ = torch.zeros(s, device=q.device, dtype=torch.bool); vm_[R:nv_] = True; rm_ = vm_ & ~qm
++            ratio = float(rho_[:, qm].mean() / (rho_[:, rm_].mean() + 1e-6)) if rm_.any() else 0.0
++            want_bias = ratio > kv["autothr"]
++            if want_diag: _S["diag"][_S["layer"]].setdefault("auto_on", []).append(int(want_bias))
++        if want_bias:
++            if kv["tau"] is not None or kv.get("tmode") in ("power", "powerlayer"):
++                bias = _tau_bias(logit_rho, qm, kv)
++            else:
++                bias = qm[None, None, :].float() * cfg[0]
++            if _S.get("bdir_t") is not None:                 # 规则 b: 逐头方向 × 该层 GAP 幅度 (bias [B,H,L]; 方向可为负 = 压该头)
++                bias = bias * _S["bdir_t"][_S["layer"]].to(bias.device, bias.dtype)[None, :, None]
++            if kv.get("cfix") is not None:                   # 两侧都固定 (rebuttal): 非编辑区视频 query 常数 −cfix
++                nv_r = _S.get("nvid", s); rest_q = torch.zeros(s, device=q.device, dtype=torch.bool); rest_q[R:nv_r] = True; rest_q &= ~qm
++                bias = bias - rest_q[None, None, :].float() * kv["cfix"]
++            elif kv.get("rneg", 0.0) > 0:                      # 对偶 GAP: 非编辑区视频 query 按自身赤字反向偏置
++                nv_r = _S.get("nvid", s); rest_q = torch.zeros(s, device=q.device, dtype=torch.bool); rest_q[R:nv_r] = True; rest_q &= ~qm
++                if rest_q.any():
++                    rho_r = torch.sigmoid(logit_rho[..., rest_q]).mean()
++                    bias = bias - rest_q[None, None, :].float() * float(kv["rneg"] * torch.log(1.0 / rho_r.clamp(min=1e-6)))
++            if want_diag:
++                _S["diag"][_S["layer"]]["bias"].append(float(bias[0][:, qm].mean()))
++            lse2b = lse2 + bias
++        else:
++            lse2b = lse2
++        lse = torch.logaddexp(lse1, lse2b)
++        w1 = torch.exp(lse1 - lse).permute(0, 2, 1)[..., None]     # [B,L,H,1]
++        w2 = torch.exp(lse2b - lse).permute(0, 2, 1)[..., None]
++        # --- 探针(VACE_PROBE=1): 层内 logit 离散度 sigma / 两组答案分歧 dnorm / 输出范数 onorm
++        #     相对表征扰动 = |w2 - rho| * dnorm / onorm —— 用于检验"最优点是否对应固定的扰动水平"
++        if want_diag and os.environ.get("VACE_PROBE", "") == "1":
++            with torch.no_grad():
++                _e = _S["diag"][_S["layer"]].setdefault("probe", [])
++                _qm = qm
++                _sig = float(logit_rho[:, :, _qm].float().std()) if logit_rho.dim() == 3 else float(logit_rho.float().std())
++                _dn = float((o1.float() - o2.float())[:, _qm].norm(dim=-1).mean())
++                _oo = (w1 * o1.float() + w2 * o2.float())
++                _on = float(_oo[:, _qm].norm(dim=-1).mean())
++                _w2m = float(w2[:, _qm].mean()); _rhom = float(rho[:, _qm].mean())
++                _e.append([_sig, _dn, _on, _w2m, _rhom])
++        o = (w1 * o1.float() + kv.get("oscale", 1.0) * w2 * o2.float()).to(torch.bfloat16)   # oscale≠1: IP-Adapter 式输出缩放基线 (不重归一化)
++    o = o.to(out_dtype).flatten(2)
++    return self.o(o)
++
++
++def install(model):
++    """给 VaceWanModel 的每个主干 block 装上带层号的 steered self-attn(VACE context blocks 不动)."""
++    txt = os.environ.get("VACE_STEER", "").strip()
++    if not txt:
++        return False
++    _S["cfg"] = parse_cfg(txt)
++    import types
++    for idx, block in enumerate(model.blocks):
++        sa = block.self_attn
++        def fwd(self, x, seq_lens, grid_sizes, freqs, _idx=idx):
++            _S["layer"] = _idx
++            if _idx == 0: _S["nstep"] = _S.get("nstep", 0) + 1
++            return _steered_self_attn(self, x, seq_lens, grid_sizes, freqs)
++        sa.forward = types.MethodType(fwd, sa)
++    if not getattr(model, "_steer_tfwd", False):      # 包一层 forward 抓 t -> sigma (0-1000 归一到 (0,1])
++        _orig_fwd = model.forward
++        def _fwd_t(*a, **kw):
++            try:
++                ts = kw.get("t", a[1] if len(a) > 1 else None)
++                if ts is not None:
++                    v = float(ts.flatten()[0]) if hasattr(ts, "flatten") else float(ts)
++                    _S["sigma"] = v / 1000.0 if v > 1.5 else v
++                    if os.environ.get("STEER_TDEBUG"): print(f"[vace_steer] sigma={_S['sigma']:.4f} nstep={_S.get('nstep',0)}", flush=True)
++            except Exception:
++                pass
++            return _orig_fwd(*a, **kw)
++        model.forward = _fwd_t; model._steer_tfwd = True
++    _S["installed"] = True
++    print(f"[vace_steer] installed on {len(model.blocks)} blocks, cfg={_S['cfg']} kv={_S['kv']}", flush=True)
++    return True

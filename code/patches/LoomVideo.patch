@@ -1,0 +1,640 @@
+diff --git a/scripts/inference/generate_batch.py b/scripts/inference/generate_batch.py
+new file mode 100644
+index 0000000..229aa47
+--- /dev/null
++++ b/scripts/inference/generate_batch.py
+@@ -0,0 +1,216 @@
++"""
++Batch ref_edit inference for LoomVideo.
++
++Pairs ref images (ref_dir/X.jpg) with source videos (video_dir/X.mp4) by basename,
++loads the model once, shards work across processes (accelerate), skips outputs
++that already exist (resume-safe).
++
++Usage:
++  accelerate launch --num_processes=N scripts/inference/generate_batch.py \
++      --config_path configs/inference/generation.yaml \
++      --ckpt_path checkpoints/LoomVideo/RL \
++      --ref_dir /path/to/ref --video_dir /path/to/inpaint \
++      --prompt "Replace the person head in the video with the head in the image." \
++      --output_dir outputs/batch --num_inference_steps 50 --seed 0
++"""
++import argparse
++import os
++import sys
++import logging
++import traceback
++
++import torch
++import numpy as np
++from omegaconf import OmegaConf
++from accelerate import Accelerator
++from accelerate.utils import set_seed
++from diffusers.utils.export_utils import export_to_video
++from transformers import AutoProcessor
++
++os.environ["TOKENIZERS_PARALLELISM"] = "false"
++
++PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
++sys.path.insert(0, PROJECT_ROOT)
++
++from src.models.utils import load_model, load_checkpoint
++from scripts.inference.generate import (
++    load_video, load_images, temporal_downsample_for_vlm,
++)
++
++logger = logging.getLogger(__name__)
++
++
++def build_pairs(ref_dir, video_dir, limit=None):
++    refs = {os.path.splitext(f)[0]: os.path.join(ref_dir, f)
++            for f in os.listdir(ref_dir)
++            if f.lower().endswith((".jpg", ".jpeg", ".png"))}
++    pairs = []
++    for f in sorted(os.listdir(video_dir)):
++        stem, ext = os.path.splitext(f)
++        if ext.lower() != ".mp4":
++            continue
++        if stem in refs:
++            pairs.append((stem, refs[stem], os.path.join(video_dir, f)))
++    return pairs[:limit] if limit else pairs
++
++
++def prepare_inputs(model, config, processor, args, ref_path, video_path):
++    from decord import VideoReader, cpu
++    probe = VideoReader(video_path, ctx=cpu(0))
++    first = probe[0].asnumpy()
++    height, width = first.shape[0], first.shape[1]
++    del probe
++    if args.height is not None:
++        height = args.height
++    if args.width is not None:
++        width = args.width
++
++    source_pil_frames, source_video_tensor = load_video(
++        video_path, target_height=height, target_width=width
++    )
++    source_video_tensor = source_video_tensor.to(model.device)
++    num_frames = args.num_frames or source_video_tensor.shape[1]
++
++    ref_pil_images, ref_tensors = load_images(
++        [ref_path], target_height=height, target_width=width
++    )
++    ref_image_tensors = [t.to(model.device) for t in ref_tensors]
++
++    vlm_frames = temporal_downsample_for_vlm(source_pil_frames, config)
++    if len(vlm_frames) < 4 and len(source_pil_frames) >= 4:
++        # 短片(如 FF++ 33 帧)按 factor=15 只剩 2 帧, Qwen3-VL 视频处理器会报 t<temporal_factor; 至少给 4 帧
++        idx = np.linspace(0, len(source_pil_frames) - 1, 4, dtype=int).tolist()
++        vlm_frames = [source_pil_frames[i] for i in idx]
++
++    content = [{"type": "image", "image": ref_pil_images[0]},
++               {"type": "video", "video": vlm_frames},
++               {"type": "text",
++                "text": f"Edit this video with reference images: {args.prompt}"}]
++    messages = [{"role": "user", "content": content}]
++    inputs = processor.apply_chat_template(
++        messages, tokenize=True, add_generation_prompt=True,
++        return_dict=True, return_tensors="pt",
++    ).to(model.device)
++
++    generator = (torch.Generator(device=model.device).manual_seed(args.seed)
++                 if args.seed >= 0 else None)
++
++    return {
++        "input_ids": inputs["input_ids"],
++        "attention_mask": inputs["attention_mask"],
++        "pixel_values": inputs.get("pixel_values"),
++        "pixel_values_videos": inputs.get("pixel_values_videos"),
++        "image_grid_thw": inputs.get("image_grid_thw"),
++        "video_grid_thw": inputs.get("video_grid_thw"),
++        "negative_prompt": OmegaConf.select(config, "generation.negative_prompt", default=""),
++        "height": height,
++        "width": width,
++        "num_frames": num_frames,
++        "num_inference_steps": args.num_inference_steps,
++        "guidance_scale": args.guidance_scale if args.guidance_scale is not None
++            else OmegaConf.select(config, "generation.guidance_scale_edit", default=2.5),
++        "guidance_scale_visual": args.guidance_scale_visual if args.guidance_scale_visual is not None
++            else OmegaConf.select(config, "generation.guidance_scale_visual", default=1.5),
++        "source_pixel_values": [source_video_tensor],
++        "ref_pixel_values": ref_image_tensors,
++        "generator": generator,
++    }
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--config_path", type=str, required=True)
++    parser.add_argument("--ckpt_path", type=str, required=True)
++    parser.add_argument("--ref_dir", type=str, required=True)
++    parser.add_argument("--video_dir", type=str, required=True)
++    parser.add_argument("--prompt", type=str, required=True)
++    parser.add_argument("--output_dir", type=str, required=True)
++    parser.add_argument("--height", type=int, default=None)
++    parser.add_argument("--width", type=int, default=None)
++    parser.add_argument("--num_frames", type=int, default=None)
++    parser.add_argument("--num_inference_steps", type=int, default=50)
++    parser.add_argument("--guidance_scale", type=float, default=None)
++    parser.add_argument("--guidance_scale_visual", type=float, default=None)
++    parser.add_argument("--seed", type=int, default=0)
++    parser.add_argument("--fps", type=int, default=24)
++    parser.add_argument("--mask_dir", type=str, default=None, help="驱动头 mask 目录(LOOM_STEER 用)")
++    parser.add_argument("--list", type=str, default=None, help="只跑清单里的 stem")
++    parser.add_argument("--limit", type=int, default=None,
++                        help="Only process the first N pairs (for trial runs).")
++    args = parser.parse_args()
++
++    accelerator = Accelerator(mixed_precision="bf16")
++    logging.basicConfig(
++        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
++        datefmt="%Y/%m/%d %H:%M:%S",
++        level=logging.INFO,
++    )
++    if args.seed >= 0:
++        set_seed(args.seed)
++
++    config = OmegaConf.load(args.config_path)
++    os.makedirs(args.output_dir, exist_ok=True)
++
++    pairs = build_pairs(args.ref_dir, args.video_dir, args.limit)
++    if args.list:
++        keep = {l.strip().replace(".mp4", "") for l in open(args.list) if l.strip()}
++        pairs = [p for p in pairs if p[0] in keep]
++    logger.info(f"[rank {accelerator.process_index}] total pairs: {len(pairs)}")
++
++    model = load_model(config)
++    load_checkpoint(model, args.ckpt_path)
++    model.to(dtype=torch.bfloat16, device=accelerator.device)
++    model.eval()
++    if os.environ.get("LOOM_STEER", "").strip():
++        from src.models.transformers.loom_steer import install as _steer_install
++        _steer_install(model.gen_model)
++
++    processor = AutoProcessor.from_pretrained(
++        config.model.und.pretrained_model_path, trust_remote_code=True
++    )
++
++    rank, world = accelerator.process_index, accelerator.num_processes
++    my_pairs = pairs[rank::world]
++    logger.info(f"[rank {rank}] assigned {len(my_pairs)} pairs")
++
++    done = failed = skipped = 0
++    _PJ = __import__("json").load(open(os.environ["LOOM_PROMPT_JSON"])) if os.environ.get("LOOM_PROMPT_JSON") else {}   # 可选逐条 prompt (视频物体替换)
++    _P0 = args.prompt
++    for i, (stem, ref_path, video_path) in enumerate(my_pairs):
++        out_path = os.path.join(args.output_dir, f"{stem}.mp4")
++        _tmps = __import__('glob').glob(out_path + '.rank*.tmp.mp4'); _live = any(__import__('time').time() - os.path.getmtime(t) < 1800 for t in _tmps if os.path.exists(t))
++        if os.path.exists(out_path) or _live:   # 只把 30 分钟内还在写的 tmp 视为进行中 (被杀进程留下的旧 tmp 不算)
++            skipped += 1
++            continue   # 已生成或其他 lane 正在生成
++        args.prompt = _PJ.get(stem, _P0)
++        try:
++            kwargs = prepare_inputs(model, config, processor, args, ref_path, video_path)
++            if os.environ.get("LOOM_RCFG", "").strip() and args.mask_dir:
++                os.environ["LOOM_RCFG_MASK"] = os.path.join(args.mask_dir, stem + ".mp4")
++            if os.environ.get("LOOM_STEER", "").strip() and args.mask_dir:
++                from src.models.transformers.loom_steer import set_mask as _steer_mask
++                _rmd = os.environ.get("LOOM_REF_MASK_DIR", os.path.join(os.path.dirname(args.ref_dir.rstrip('/')), 'ref_head_mask'))
++                _steer_mask(os.path.join(args.mask_dir, stem + ".mp4"), kwargs["num_frames"], kwargs["height"], kwargs["width"],
++                            ref_mask_path=os.path.join(_rmd, stem + ".png"), name=stem)
++            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
++                output = model.generate(**kwargs)
++            if os.environ.get("LOOM_RAM", "").strip():
++                from src.models.transformers.loom_steer import ram_common as _rc
++                _rc.dump(os.path.join(args.output_dir, "ram", stem + ".json"), {"stem": stem})
++            tmp_path = out_path + f".rank{rank}.tmp.mp4"
++            export_to_video(output, tmp_path, fps=args.fps)
++            os.replace(tmp_path, out_path)
++            if os.environ.get("LOOM_STEER", "").strip():
++                from src.models.transformers.loom_steer import flush_diag as _steer_flush; _steer_flush()
++            done += 1
++            logger.info(f"[rank {rank}] ({i+1}/{len(my_pairs)}) saved {stem}")
++        except Exception:
++            failed += 1
++            logger.error(f"[rank {rank}] FAILED {stem}\n{traceback.format_exc()}")
++
++    logger.info(f"[rank {rank}] finished: done={done} skipped={skipped} failed={failed}")
++    accelerator.wait_for_everyone()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/models/transformers/loom_steer.py b/src/models/transformers/loom_steer.py
+new file mode 100644
+index 0000000..53bb0c1
+--- /dev/null
++++ b/src/models/transformers/loom_steer.py
+@@ -0,0 +1,301 @@
++# -*- coding: utf-8 -*-
++"""Reference-Attention Steering for LoomVideo (实验 hook, 不改权重). v2: flash-attn 两次 + LSE 合并; + tau / kmask / diag.
++LoomVideo 把 ref 图 token **接在视频 token 之后**(负时间 RoPE), 主干 attn1 自注意力覆盖 [视频 token, ref token]。
++环境变量 LOOM_STEER="b,layers,mode[,key=val ...]" (mode=head: 驱动头 mask 内的视频 query; all: 全部视频 query)
++    tau=<f>    目标质量引导 b_q = clip(logit(tau) − logit(ρ), taumin, bmax), ρ = sigmoid(lse_ref − lse_rest); 设了 tau 则 b 忽略
++    kmask=1    ref key 只取 ref 头区 token (ref_head_mask png), 其余 ref token 并入 rest
++    diag=<dir> 每条 clip 落 json: 每层每次调用 ρ 统计
++"""
++import os, json, torch, numpy as np
++import torch.nn.functional as F
++from flash_attn import flash_attn_func
++
++_S = {"cfg": None, "kv": {}, "layer": None, "len_map": {}, "qmask": None, "grid": None, "khead": None, "diag": None, "name": None}
++
++
++def parse_cfg(txt):
++    parts = [p.strip() for p in txt.split(",")]
++    pos = [p for p in parts if "=" not in p]; kv = dict(p.split("=", 1) for p in parts if "=" in p)
++    b, layers, mode = (pos + ["all", "head"])[:3]
++    b = float(b)
++    if layers in ("all", "auto"): ls = set(range(200))
++    elif "-" in layers: a_, b_ = layers.split("-"); ls = set(range(int(a_), int(b_) + 1))
++    else: ls = set(int(x) for x in layers.split(";") if x)
++    _S["kv"] = {"tau": float(kv["tau"]) if "tau" in kv else None, "taumin": float(kv.get("taumin", 0.0)),
++                "bmax": float(kv.get("bmax", 8.0)), "kmask": int(kv.get("kmask", 0)), "qmap": int(kv.get("qmap", 0)), "diag": kv.get("diag"), "tmode": kv.get("tmode", "query"), "auto": layers == "auto", "autothr": float(kv.get("autothr", 1.5)), "rneg": float(kv.get("rneg", 0.0)), "cneg": float(kv.get("cneg", 0.0)), "kd": float(kv.get("kd", 1.0)), "vd": float(kv.get("vd", 1.0)), "dip": float(kv.get("dip", 1.0)), "btab": kv.get("btab"), "gamma": float(kv.get("gamma", 0.4)),
++                # 单遍自定位: 前 selfmask 步不加偏置, 只在 selflayers (默认后半层) 累积逐 query ρ 图;
++                # 之后按 selfq 分位逐 latent 帧阈值化+膨胀成编辑区, 照常加偏置. 全程不读外部 mask.
++                "selfmask": int(kv["selfmask"]) if "selfmask" in kv else None, "selfq": float(kv.get("selfq", 0.70)), "selflayers": kv.get("selflayers"),
++                # tend=<int>: 第 tend 步之后释放偏置(后期步不再从粗糙参考取样, 让模型自己合成高频)。
++                # 默认 None = 全程加偏置, 与既有行为一致。
++                "tend": int(kv["tend"]) if "tend" in kv else None,
++                # tsig=<sigma>: sigma 低于该值的后期步释放偏置 (与 flux2/omnigen2 同一把尺子, 跨骨干可比)
++                "tsig": float(kv["tsig"]) if "tsig" in kv else None,
++                "tstart": float(kv["tstart"]) if "tstart" in kv else None}   # tstart=<sigma>: 只在 sigma<=tstart 的步加偏置 (跳过高噪早期步)
++    _S["kv"]["bdir"] = kv.get("bdir")
++    if kv.get("bdir"):
++        _bd = torch.load(kv["bdir"], map_location="cpu"); _bd = _bd["dir"] if isinstance(_bd, dict) else _bd
++        _S["bdir_t"] = _bd.float(); print(f"[loom_steer] bdir {kv['bdir']} shape {tuple(_bd.shape)} mean|dir| {float(_bd.float().abs().mean()):.3f}", flush=True)
++    else: _S["bdir_t"] = None
++    return (b, ls, mode.strip())
++
++
++def record_lengths(seq_lens, gen_seq_lens):
++    """forward_early_layers 调用: 每个样本 总长 → 视频 token 数 (ref token = 总长 − 视频 token 数)."""
++    _S["len_map"] = {int(t): int(v) for t, v in zip(seq_lens, gen_seq_lens)}
++
++
++def set_mask(mask_path, num_frames, height, width, vae_t=4, vae_s=16, patch=2, ref_mask_path=None, name=None):
++    """驱动头 mask 视频 → 视频 token 级 query mask, 帧优先 (F_lat, H/32, W/32). ref_mask_path: ref 头区 png → ref token key mask."""
++    if _S["cfg"] is None: return
++    import cv2, numpy as np
++    dil = int(os.environ.get("LOOM_STEER_DILATE", "1"))   # 膨胀格数(消融用 0)
++    _S["name"] = name
++    Fl = (num_frames - 1) // vae_t + 1; Hp = height // vae_s // patch; Wp = width // vae_s // patch
++    cap = cv2.VideoCapture(mask_path); frames = []
++    while True:
++        ok, fr = cap.read()
++        if not ok: break
++        frames.append(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY))
++    cap.release()
++    m = np.zeros((Fl, Hp, Wp), np.float32)
++    for f in range(Fl):
++        idx = min(f * vae_t, len(frames) - 1)
++        g = cv2.resize(frames[idx].astype(np.float32) / 255.0, (Wp, Hp), interpolation=cv2.INTER_AREA)
++        g = (g > 0.05).astype(np.float32)
++        if dil > 0: g = cv2.dilate(g, np.ones((2 * dil + 1, 2 * dil + 1), np.float32))
++        m[f] = g
++    q = torch.from_numpy(m.reshape(-1) > 0.5)
++    if _S["cfg"][2] == "all": q = torch.ones_like(q)
++    _S["qmask"] = q; _S["grid"] = (Fl, Hp, Wp); _S["khead"] = None; _S["qmap"] = {}
++    _S["nstep"] = 0            # 逐条重置: 原先只在 selfmask 分支里重置, tend 会跨条累加
++    if _S["kv"].get("selfmask") is not None:
++        _S["qmask"] = torch.ones_like(q); _S["selfacc"] = {}; _S["selfdone"] = False
++    if _S["kv"]["kmask"] and ref_mask_path and os.path.exists(ref_mask_path):
++        try:
++            from PIL import Image                                          # 该 venv 的 cv2 解 PNG 会报 libpng/zlib 错, 用 PIL
++            rm = np.asarray(Image.open(ref_mask_path).convert("L")).astype(np.float32) / 255.0   # ref 图被直接 resize 到 (height,width), 无 letterbox
++            g = cv2.resize(rm, (Wp, Hp), interpolation=cv2.INTER_AREA); g = (g > 0.05).astype(np.float32); g = cv2.dilate(g, np.ones((3, 3), np.float32))
++            _S["khead"] = torch.from_numpy(g.reshape(-1) > 0.5)
++            print(f"[loom_steer] kmask: ref head tokens {int(_S['khead'].sum())}/{Hp*Wp}", flush=True)
++        except Exception as e:
++            print(f"[loom_steer] kmask: failed to read {ref_mask_path}: {e!r}; whole ref", flush=True)
++    elif _S["kv"]["kmask"]:
++        print(f"[loom_steer] kmask requested but no ref mask ({ref_mask_path}); whole ref", flush=True)
++    _S["diag"] = {} if _S["kv"]["diag"] else None
++    _load_btab(name)
++    print(f"[loom_steer] cfg={_S['cfg']} kv={_S['kv']} grid={_S['grid']} query_tokens={int(q.sum())}/{q.numel()}", flush=True)
++
++
++def _load_btab(name):
++    """btab=<json>: {"tables": {tid: {layer: {"e": [...], "c": [...]}}}, "assign": {clip: tid}, "default": tid};
++    按"层×第 k 次加偏置调用"查表, 两侧都查表 (离线固定表/错配对照, 与 flux2/qwen_steer 同格式, 表由 tabctl_build.py 生成)."""
++    p = _S["kv"].get("btab"); _S["ncall"] = {}; _S["btab_cur"] = None
++    if not p: return
++    if _S.get("btab_path") != p: _S["btab_all"] = json.load(open(p)); _S["btab_path"] = p
++    B = _S["btab_all"]; tid = B.get("assign", {}).get(name, B.get("default")); _S["btab_cur"] = B["tables"][tid]
++    print(f"[loom_steer] btab {os.path.basename(p)} clip={name} -> table {tid}", flush=True)
++
++
++def flush_diag():
++    d = _S.get("diag"); dd = _S["kv"].get("diag") if _S["kv"] else None
++    if not d or not dd or not _S["name"]: return
++    os.makedirs(dd, exist_ok=True)
++    out = {"name": _S["name"], "cfg": str(_S["cfg"]), "kv": _S["kv"], "grid": _S["grid"],
++           "n_query": int(_S["qmask"].sum()) if _S["qmask"] is not None else 0, "layers": {str(k): v for k, v in sorted(d.items())}}
++    json.dump(out, open(os.path.join(dd, _S["name"] + ".json"), "w")); _S["diag"] = {}
++    if _S.get("qmap"):
++        np.savez(os.path.join(dd, _S["name"] + "_qmap.npz"), grid=np.array(_S["grid"]), **{f"L{k}": v[0] / max(v[1], 1) for k, v in _S["qmap"].items()}); _S["qmap"] = {}
++
++
++def _tau_bias(logit_rho, qm, kv):
++    """tau 目标质量 → 偏置 [B,H,L] (只在 qm 的 query 上非零).
++    tmode=query: 每个 query/head 各自 b = clip(logit(tau) − logit(ρ)); head: 每 head 一个标量 b 使编辑区平均 ρ = tau;
++    layer: 整层一个标量 b. head/layer 用二分求解 (单调), 保留 head 间的结构."""
++    t = kv["tau"]; lo_, hi_ = kv["taumin"], kv["bmax"]; mode = kv.get("tmode", "query")
++    if mode in ("power", "powerlayer"):                      # b = γ·ln(1/ρ): 三主干最佳 b 的经验律 (ρ' ≈ ρ^(1-γ))
++        g = kv.get("gamma", 0.4)
++        if mode == "power":
++            b = g * torch.nn.functional.softplus(-logit_rho)  # ln(1+e^{-x}) = -ln ρ
++        else:
++            rho_m = torch.sigmoid(logit_rho[..., qm]).mean()
++            b = torch.full_like(logit_rho, float(g * torch.log(1.0 / rho_m.clamp(min=1e-6))))
++        return b.clamp(min=lo_, max=hi_) * qm[None, None, :].float()
++    if mode == "query":
++        target = float(torch.log(torch.tensor(t / (1 - t))))
++        return (target - logit_rho).clamp(min=lo_, max=hi_) * qm[None, None, :].float()
++    lr = logit_rho[..., qm]                                   # [B,H,Q]
++    red = (1, 2) if mode == "layer" else (2,)                 # layer: 全部 head 共享; head: 每 head
++    shape = [logit_rho.shape[0], 1, 1] if mode == "layer" else [logit_rho.shape[0], logit_rho.shape[1], 1]
++    lo = torch.full(shape, lo_, device=logit_rho.device); hi = torch.full(shape, hi_, device=logit_rho.device)
++    if float(torch.sigmoid(lr).mean()) >= t and mode == "layer":
++        return torch.zeros_like(logit_rho)
++    for _ in range(20):
++        mid = (lo + hi) / 2
++        m = torch.sigmoid(lr + mid).mean(dim=red, keepdim=True)
++        lo = torch.where(m < t, mid, lo); hi = torch.where(m < t, hi, mid)
++    b = (lo + hi) / 2                                         # [B,1,1] or [B,H,1]
++    return (b * torch.ones_like(logit_rho)) * qm[None, None, :].float()
++
++
++_RAM_ON = bool(os.environ.get("LOOM_RAM", "").strip())
++if _RAM_ON:
++    import ram_common  # optional attention-mass diagnostics (not needed for RefGAP)
++
++class _Wrap:
++    def __init__(self, orig, idx): self.orig, self.idx = orig, idx
++    def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, rotary_emb=None, **kw):
++        cfg = _S["cfg"]; kv = _S["kv"]
++        if _RAM_ON and encoder_hidden_states is None and _S["qmask"] is not None:
++            L = hidden_states.shape[1]; vlen = _S["len_map"].get(L)
++            if vlen is not None and vlen < L and _S["qmask"].numel() == vlen:
++                q, k, _, _, _ = self.orig.get_qkv(attn, hidden_states, None, rotary_emb)
++                ram_common.accumulate(self.idx, q, k, torch.nonzero(_S["qmask"]).flatten().to(q.device), vlen, L)
++        if cfg is None or encoder_hidden_states is not None or attention_mask is not None:
++            return self.orig(attn, hidden_states, encoder_hidden_states, attention_mask, rotary_emb, **kw)
++        in_layer = self.idx in cfg[1]
++        want_bias = in_layer and (kv.get("rneg", 0.0) > 0 or bool(kv.get("btab")) or cfg[0] != 0.0 or kv["tau"] is not None or kv.get("tmode") in ("power", "powerlayer") or kv.get("kd", 1.0) != 1.0 or kv.get("vd", 1.0) != 1.0 or kv.get("dip", 1.0) != 1.0)
++        if _S.get("probe_gate") is not None: want_bias = in_layer         # probe-gate 探针模式 (在 bypass 判定前)
++        want_diag = _S["diag"] is not None
++        sm = _S["kv"].get("selfmask")
++        if self.idx == 0:
++            _S["nstep"] = _S.get("nstep", 0) + 1
++            if os.environ.get("LOOM_NSTEP_DEBUG"): print(f"[loom_steer] nstep={_S['nstep']}", flush=True)
++        want_self = sm is not None and not _S.get("selfdone")
++        if want_self: want_bias = False
++        _te = kv.get("tend")
++        if _te is not None and _S.get("nstep", 0) > _te: want_bias = False   # 后期步释放(按步数)
++        _ts = kv.get("tsig")
++        if _ts is not None and _S.get("sigma") is not None and _S["sigma"] < _ts: want_bias = False   # 后期步释放(按 sigma)
++        _t0 = kv.get("tstart")
++        if _t0 is not None and _S.get("sigma") is not None and _S["sigma"] > _t0: want_bias = False   # 早期高噪步不推(按 sigma)
++        L = hidden_states.shape[1]; vlen = _S["len_map"].get(L)
++        if not (want_bias or want_diag or want_self) or vlen is None or vlen >= L or _S["qmask"] is None or _S["qmask"].numel() != vlen or hidden_states.shape[0] != 1:
++            return self.orig(attn, hidden_states, encoder_hidden_states, attention_mask, rotary_emb, **kw)
++        q, k, v, _, _ = self.orig.get_qkv(attn, hidden_states, None, rotary_emb)       # [B,H,L,D]
++        dev = q.device
++        qb, kb, vb = (t.transpose(1, 2).to(torch.bfloat16) for t in (q, k, v))          # [B,L,H,D]
++        R = L - vlen
++        if not _S.get("LOOM_LAYOUT_PRINTED"):
++            _S["LOOM_LAYOUT_PRINTED"]=1; print(f"[loom_steer] layout: total_keys={L} video={vlen} ref={R} uniform={R/max(L,1):.4f}", flush=True)
++        kh = _S["khead"]
++        if kh is not None and kh.numel() == R:
++            kh = kh.to(dev)
++            k_ref, v_ref = kb[:, vlen:][:, kh], vb[:, vlen:][:, kh]
++            k_rest = torch.cat([kb[:, :vlen], kb[:, vlen:][:, ~kh]], 1); v_rest = torch.cat([vb[:, :vlen], vb[:, vlen:][:, ~kh]], 1)
++        else:
++            k_ref, v_ref, k_rest, v_rest = kb[:, vlen:], vb[:, vlen:], kb[:, :vlen], vb[:, :vlen]
++        if kv.get("kd", 1.0) != 1.0 or kv.get("vd", 1.0) != 1.0:   # GRAG/DCAG 式外部基线 (rebuttal): 参考 token 的 K/V 绕其均值缩放偏差, 作用于全部 query
++            _m = k_ref.float().mean(1, keepdim=True); k_ref = (_m + kv["kd"] * (k_ref.float() - _m)).to(k_ref.dtype)
++            _m = v_ref.float().mean(1, keepdim=True); v_ref = (_m + kv["vd"] * (v_ref.float() - _m)).to(v_ref.dtype)
++        o1, lse1, _ = flash_attn_func(qb, k_rest, v_rest, return_attn_probs=True)   # o [B,L,H,D], lse [B,H,L]
++        o2, lse2, _ = flash_attn_func(qb, k_ref, v_ref, return_attn_probs=True)
++        lse1 = lse1.float(); lse2 = lse2.float()
++        qm = torch.zeros(L, dtype=torch.bool, device=dev); qm[:vlen] = _S["qmask"].to(dev)
++        logit_rho = lse2 - lse1
++        if want_self:
++            lo, hi = (int(x) for x in kv["selflayers"].split("-")) if kv.get("selflayers") else (max(cfg[1]) // 2 if cfg[1] else 15, 10 ** 6)
++            if lo <= self.idx <= hi:
++                _v = torch.sigmoid(logit_rho[0])[:, :vlen].mean(0).float().cpu().numpy()
++                _a = _S.setdefault("selfacc", {}).setdefault(self.idx, [np.zeros_like(_v), 0]); _a[0] += _v; _a[1] += 1
++            if _S.get("nstep", 0) > sm and _S.get("selfacc"):
++                import cv2
++                Fl, Hp, Wp = _S["grid"]
++                _g = np.mean([a[0] / max(a[1], 1) for a in _S["selfacc"].values()], 0).reshape(Fl, Hp, Wp)
++                _mk = np.stack([cv2.dilate((_g[t] >= np.quantile(_g[t], kv["selfq"])).astype(np.uint8), np.ones((3, 3), np.uint8)) for t in range(Fl)])
++                _S["qmask"] = torch.from_numpy(_mk.reshape(-1) > 0); _S["selfdone"] = True
++                qm = torch.zeros(L, dtype=torch.bool, device=dev); qm[:vlen] = _S["qmask"].to(dev)
++                print(f"[loom_steer] selfmask built at step {_S.get('nstep')} from {len(_S['selfacc'])} layers, edit frac {_mk.mean():.3f}", flush=True)
++        if want_diag:
++            rho = torch.sigmoid(logit_rho[0])
++            rest_m = torch.zeros(L, dtype=torch.bool, device=dev); rest_m[:vlen] = True; rest_m &= ~qm
++            ent = _S["diag"].setdefault(self.idx, {"edit": [], "rest": [], "edit_heads": [], "bias": []})
++            ent["edit"].append(float(rho[:, qm].mean())); ent["rest"].append(float(rho[:, rest_m].mean()) if rest_m.any() else float("nan"))
++            ent["edit_heads"].append([round(float(x), 4) for x in rho[:, qm].mean(1)])
++            if kv.get("qmap"):   # 逐 query ρ 图 (对 head 平均) 累加 → flush 时存 npz (无外部 mask 消融)
++                v = rho[:, :vlen].mean(0).float().cpu().numpy(); acc = _S.setdefault("qmap", {}).setdefault(self.idx, [np.zeros_like(v), 0]); acc[0] += v; acc[1] += 1
++        if want_bias and kv.get("auto"):                              # layers=auto: 只在模型本来就在读 ref 的层引导 (ρ_edit/ρ_rest > autothr)
++            rho_ = torch.sigmoid(logit_rho[0]); rm_ = torch.zeros(L, dtype=torch.bool, device=dev); rm_[:vlen] = True; rm_ &= ~qm
++            ratio = float(rho_[:, qm].mean() / (rho_[:, rm_].mean() + 1e-6)) if rm_.any() else 0.0
++            want_bias = ratio > kv["autothr"]
++            if want_diag: _S["diag"][self.idx].setdefault("auto_on", []).append(int(want_bias))
++        if want_bias and _S.get("btab_cur") is not None:     # 离线表: 两侧都查表, 不看本次 ρ
++            rest_q = torch.zeros(L, dtype=torch.bool, device=dev); rest_q[:vlen] = True; rest_q &= ~qm
++            k_ = _S["ncall"].get(self.idx, 0); _S["ncall"][self.idx] = k_ + 1; ent_ = _S["btab_cur"].get(str(self.idx))
++            if ent_ is None: bias = torch.zeros_like(lse2)
++            else:
++                e_ = ent_["e"][min(k_, len(ent_["e"]) - 1)]; c_ = ent_["c"][min(k_, len(ent_["c"]) - 1)]
++                bias = (qm[None, None, :].float() * e_ - rest_q[None, None, :].float() * c_) * torch.ones_like(lse2)
++            if want_diag: _S["diag"][self.idx]["bias"].append(float(bias[0][:, qm].mean()))
++            lse2b = lse2 + bias
++        elif want_bias:
++            if _S.get("probe_gate") is not None:                        # probe-gate 探针模式: bias = gate[idx,h]*edit[q]
++                bias = _S["probe_gate"][self.idx].to(logit_rho.dtype)[None, :, None] * qm[None, None, :].to(logit_rho.dtype)
++            elif kv["tau"] is not None or kv.get("tmode") in ("power", "powerlayer"):
++                bias = _tau_bias(logit_rho, qm, kv)
++            else:
++                bias = qm[None, None, :].float() * cfg[0]
++            if _S.get("bdir_t") is not None and _S.get("probe_gate") is None:   # 规则 b: 逐头方向 × 该层 GAP 幅度
++                bias = bias * _S["bdir_t"][self.idx].to(bias.device, bias.dtype)[None, :, None]
++            if kv.get("rneg", 0.0) > 0:                      # 对偶 GAP: 非编辑区视频 query 按自身赤字反向偏置
++                rest_q = torch.zeros(L, dtype=torch.bool, device=dev); rest_q[:vlen] = True; rest_q &= ~qm
++                if rest_q.any():
++                    rho_r = torch.sigmoid(logit_rho[..., rest_q]).mean()
++                    bias = bias - rest_q[None, None, :].float() * float(kv["rneg"] * torch.log(1.0 / rho_r.clamp(min=1e-6)))
++            elif kv.get("cneg", 0.0) > 0:                    # keep 侧固定常数 (两侧都固定的消融臂): 非编辑区视频 query 统一 -c
++                rest_q = torch.zeros(L, dtype=torch.bool, device=dev); rest_q[:vlen] = True; rest_q &= ~qm
++                bias = bias - rest_q[None, None, :].float() * float(kv["cneg"])
++            if want_diag: _S["diag"][self.idx]["bias"].append(float(bias[0][:, qm].mean()))
++            lse2b = lse2 + bias
++        else:
++            lse2b = lse2
++        lse = torch.logaddexp(lse1, lse2b)
++        w1 = torch.exp(lse1 - lse).permute(0, 2, 1)[..., None]; w2 = torch.exp(lse2b - lse).permute(0, 2, 1)[..., None]
++        if kv.get("dip", 1.0) != 1.0: w2 = w2.clone(); w2[:, :vlen] *= kv["dip"]   # Diptych 官方规则 (rebuttal): 视频 query 对参考的 softmax 后权重 ×λ, 不重归一化
++        o = (w1 * o1.float() + w2 * o2.float()).to(torch.bfloat16)                       # [B,L,H,D]
++        # --- 探针(LOOM_PROBE=1): 与 VACE/DirectSwap 同口径, 测相对表征扰动 (w2-rho)*dnorm/onorm
++        if want_diag and os.environ.get("LOOM_PROBE", "") == "1":
++            with torch.no_grad():
++                _e = _S["diag"][self.idx].setdefault("probe", [])
++                _sig = float((lse2 - lse1)[:, :, qm].float().std())
++                _dn = float((o1.float() - o2.float())[:, qm].norm(dim=-1).mean())
++                _on = float(o.float()[:, qm].norm(dim=-1).mean())
++                _w2m = float(w2[:, qm].mean())
++                _rhom = float(torch.sigmoid(lse2 - lse1)[:, :, qm].float().mean())
++                _e.append([_sig, _dn, _on, _w2m, _rhom])
++        o = o.flatten(2, 3).type_as(hidden_states)
++        o = attn.to_out[0](o); o = attn.to_out[1](o)
++        return o
++
++
++def install(gen_model):
++    txt = os.environ.get("LOOM_STEER", "").strip()
++    if not txt: return False
++    _S["cfg"] = parse_cfg(txt)
++    if _RAM_ON: ram_common.reset()
++    for idx, blk in enumerate(gen_model.blocks):
++        blk.attn1.processor = _Wrap(blk.attn1.processor, idx)
++    if not getattr(gen_model, "_steer_tfwd", False):          # 包一层 forward 抓 timestep -> sigma
++        _orig = gen_model.forward
++        def _fwd(*a, **kw):
++            if os.environ.get("STEER_TDEBUG") and not _S.get("_argdump"):
++                _S["_argdump"] = True
++                print("[loom_steer] fwd kwargs=" + str({k: (type(v).__name__, getattr(v, "shape", None)) for k, v in kw.items()}), flush=True)
++                print("[loom_steer] fwd args=" + str([(type(x).__name__, getattr(x, "shape", None)) for x in a]), flush=True)
++            ts = kw.get("timestep")
++            if ts is None:
++                for x in a:
++                    if hasattr(x, "ndim") and x.ndim <= 1 and x.numel() >= 1 and getattr(x, "dtype", None) is not None \
++                       and x.dtype.is_floating_point: ts = x; break
++            if ts is not None:
++                v = float(ts.flatten()[0])
++                _S["sigma"] = v / 1000.0 if v > 1.5 else v     # 有的调度器给 0-1000, 归一到 (0,1]
++                if os.environ.get("STEER_TDEBUG"): print(f"[loom_steer] sigma={_S['sigma']:.4f}", flush=True)
++            return _orig(*a, **kw)
++        import functools, inspect
++        functools.update_wrapper(_fwd, _orig)
++        try: _fwd.__signature__ = inspect.signature(_orig)
++        except Exception: pass
++        gen_model.forward = _fwd; gen_model._steer_tfwd = True
++    print(f"[loom_steer] installed on {len(gen_model.blocks)} blocks, cfg={_S['cfg']} kv={_S['kv']}", flush=True)
++    return True
+diff --git a/src/models/transformers/loomvideo.py b/src/models/transformers/loomvideo.py
+index b250e1a..0f1f30b 100644
+--- a/src/models/transformers/loomvideo.py
++++ b/src/models/transformers/loomvideo.py
+@@ -1,7 +1,9 @@
++import os
+ from typing import List, Dict, Any, Optional, Union
+ import math
+ import tqdm
+ 
++import os
+ import torch
+ import torch.nn as nn
+ from torch.utils.checkpoint import checkpoint
+@@ -913,6 +915,39 @@ class LoomVideo(ModelMixin):
+         else:
+             ref_latents = None
+ 
++        # ---- ref-CFG 实验 (LOOM_RCFG="scale=<s>[,mask=1][,dil=<k>]"): 第四次前向 = 完整条件但 ref latent 换成白图,
++        #      pred += s·M·(full − negref); M 为驱动头 mask 的 latent 级掩码 (LOOM_RCFG_MASK 指向 mask mp4), dil 为 latent 格膨胀半径
++        _rcfg = None; ref_latents_neg = None
++        _rc = os.environ.get("LOOM_RCFG", "").strip()
++        if _rc and ref_latents is not None:
++            _rcfg = {"scale": 0.5, "mask": 1, "dil": 1}
++            for q_ in _rc.split(","):
++                if "=" in q_:
++                    k_, v_ = q_.strip().split("=", 1); _rcfg[k_] = float(v_) if k_ == "scale" else int(v_)
++            ref_latents_neg = [self.get_latents(torch.ones_like(rpv)) for rpv in ref_pixel_values]   # 白图 = +1 ([-1,1])
++            _gm = None
++            _mp = os.environ.get("LOOM_RCFG_MASK", "")
++            if _rcfg["mask"] and _mp and os.path.exists(_mp):
++                import cv2, numpy as np
++                _Fl, _h, _w = gen_latents.shape[2], gen_latents.shape[3], gen_latents.shape[4]
++                _cap = cv2.VideoCapture(_mp); _frames = []
++                while True:
++                    _ok, _fr = _cap.read()
++                    if not _ok: break
++                    _frames.append(cv2.cvtColor(_fr, cv2.COLOR_BGR2GRAY))
++                _cap.release()
++                _m = np.zeros((_Fl, _h, _w), np.float32)
++                for _f in range(_Fl):
++                    _g = cv2.resize(_frames[min(_f * 4, len(_frames) - 1)].astype(np.float32) / 255.0, (_w, _h), interpolation=cv2.INTER_AREA)
++                    _g = (_g > 0.05).astype(np.float32)
++                    if _rcfg["dil"] > 0: _g = cv2.dilate(_g, np.ones((2 * _rcfg["dil"] + 1,) * 2, np.float32))
++                    _m[_f] = _g
++                _gm = torch.from_numpy(_m)[None, None].to(device=device, dtype=gen_latents.dtype)   # [1,1,Fl,h,w]
++                print(f"[loom_rcfg] {_rcfg} mask latents {int(_m.sum())}/{_m.size}", flush=True)
++            else:
++                print(f"[loom_rcfg] {_rcfg} no mask ({_mp}); guidance on whole latent", flush=True)
++            _rcfg["_gm"] = _gm
++
+         # Prepare timesteps
+         self.gen_scheduler.set_timesteps(num_inference_steps, device=device)
+         timesteps = self.gen_scheduler.timesteps
+@@ -958,6 +993,12 @@ class LoomVideo(ModelMixin):
+ 
+             # Compute source scale from current timestep
+             current_sigma = t.float() / self.gen_scheduler.config.num_train_timesteps
++            try:                                    # 把 sigma 发布给 loom_steer, 供 tsig 门控 (加性, 失败不影响采样)
++                from . import loom_steer as _lsteer
++                _lsteer._S["sigma"] = float(current_sigma.flatten()[0])
++                if os.environ.get("STEER_TDEBUG"): print(f"[loom_steer] sigma={_lsteer._S['sigma']:.4f}", flush=True)
++            except Exception:
++                pass
+             current_source_scale = current_sigma.unsqueeze(0).to(device)
+ 
+             # Full condition forward
+@@ -1007,6 +1048,21 @@ class LoomVideo(ModelMixin):
+             else:
+                 gen_noise_pred = gen_noise_full
+ 
++            if _rcfg is not None:
++                gen_noise_negref = self.forward_gen(
++                    all_und_hidden_states=all_hidden_states_full,
++                    gen_hidden_states=gen_latents_input,
++                    gen_timestep=gen_timestep,
++                    gen_encoder_hidden_states=self.fixed_t5_embeds.to(device),
++                    source_hidden_states=source_latents,
++                    source_scale=current_source_scale,
++                    ref_hidden_states=ref_latents_neg,
++                )
++                _gd = gen_noise_full - gen_noise_negref
++                if _rcfg.get("_gm") is not None:
++                    _gd = _gd * _rcfg["_gm"].to(_gd.dtype)
++                gen_noise_pred = gen_noise_pred + _rcfg["scale"] * _gd
++
+             gen_latents = self.gen_scheduler.step(gen_noise_pred, t, gen_latents, return_dict=False)[0]
+             progress_bar.update(1)
+ 
+diff --git a/src/models/transformers/wan22.py b/src/models/transformers/wan22.py
+index 3c310e6..33f4d42 100644
+--- a/src/models/transformers/wan22.py
++++ b/src/models/transformers/wan22.py
+@@ -11,6 +11,7 @@ Reference: https://github.com/huggingface/diffusers/blob/main/src/diffusers/mode
+ """
+ 
+ import math
++import os
+ from typing import Optional, Tuple, List
+ 
+ import numpy as np
+@@ -528,6 +529,9 @@ class WanTransformer3DModel(WanTransformer3DModel):
+                 seq_lens.append(hidden_state.shape[1])
+ 
+         hidden_states = torch.cat(hidden_states_list, dim=1)  # [1, sum(L), C]
++        if os.environ.get("LOOM_STEER", "").strip():   # 参考注意力引导: 记录每样本 总长→视频 token 数
++            from .loom_steer import record_lengths
++            record_lengths(seq_lens, gen_seq_lens)
+         rotary_emb_cos = torch.cat(rotary_emb_cos, dim=1)
+         rotary_emb_sin = torch.cat(rotary_emb_sin, dim=1)
+         rotary_emb = (rotary_emb_cos, rotary_emb_sin)

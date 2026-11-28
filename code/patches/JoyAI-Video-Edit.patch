@@ -1,0 +1,914 @@
+diff --git a/bench/serve_joyai.sh b/bench/serve_joyai.sh
+new file mode 100644
+index 0000000..40b3df8
+--- /dev/null
++++ b/bench/serve_joyai.sh
+@@ -0,0 +1,67 @@
++#!/usr/bin/env bash
++# Keep JoyAI servers resident so no run ever pays the ~8 min model load again.
++#
++#   bash bench/serve_joyai.sh                 # default: GPU3 -> 8093 (interactive), GPU2 -> 8092 (batch)
++#   GPUS="3:8093 2:8092 4:8094" bash bench/serve_joyai.sh
++#
++# Each server is supervised: if it dies it is restarted automatically. Status/ports:
++#   bash bench/serve_joyai.sh status
++#   bash bench/serve_joyai.sh stop
++set -uo pipefail
++HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++GPUS="${GPUS:-2:8092 3:8093 4:8094 5:8095}"
++LOGD="$HERE/bench/serve_logs"
++PIDD="$LOGD/pids"
++mkdir -p "$LOGD" "$PIDD"
++
++case "${1:-start}" in
++  status)
++    for spec in $GPUS; do
++      port="${spec#*:}"
++      if curl -sf -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
++        echo "port $port: UP   (gpu ${spec%%:*})"
++      else
++        echo "port $port: down (gpu ${spec%%:*})"
++      fi
++    done
++    exit 0 ;;
++  stop)
++    for f in "$PIDD"/*.pid; do
++      [ -e "$f" ] || continue
++      kill "$(cat "$f")" 2>/dev/null
++      rm -f "$f"
++    done
++    pkill -f "serve_joyomni_streaming.py" 2>/dev/null
++    echo "stopped"; exit 0 ;;
++esac
++
++for spec in $GPUS; do
++  gpu="${spec%%:*}"; port="${spec#*:}"
++  if curl -sf -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
++    echo "port $port already up (gpu $gpu)"; continue
++  fi
++  # 别在已被占用的卡上再起一个 —— 两个 16B 模型挤一张 80G 卡必 OOM,
++  # 而守护会不停重启,变成 OOM 死循环。
++  used=$(nvidia-smi -i "$gpu" --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || echo 0)
++  if [ "${used:-0}" -gt 2000 ]; then
++    echo "[skip] gpu $gpu already holds ${used} MiB — 换一张空卡再起 $port" >&2; continue
++  fi
++  if pgrep -f "serve_joyomni_streaming.py.*--port $port" >/dev/null 2>&1; then
++    echo "[skip] a server for port $port is already running" >&2; continue
++  fi
++  # supervisor: restart the server whenever it exits
++  setsid nohup bash -c "
++    while true; do
++      CUDA_VISIBLE_DEVICES=$gpu bash '$HERE/deploy/run_server.sh' --port $port --no-use-pe \
++        >> '$LOGD/server_${port}.log' 2>&1
++      echo \"[supervisor] server on $port exited, restarting in 10s\" >> '$LOGD/server_${port}.log'
++      sleep 10
++    done
++  " > /dev/null 2>&1 &
++  echo $! > "$PIDD/$port.pid"
++  echo "launched gpu $gpu -> port $port (log: $LOGD/server_${port}.log)"
++done
++echo
++echo "模型加载约 8 分钟。就绪后用:"
++echo "  bash bench/serve_joyai.sh status"
++echo "  bash bench/joyai_batch.sh <src_dir> <out_dir> [ref_dir]"
+diff --git a/bench/ws_client.py b/bench/ws_client.py
+new file mode 100644
+index 0000000..e961874
+--- /dev/null
++++ b/bench/ws_client.py
+@@ -0,0 +1,274 @@
++"""Offline benchmark client for the JoyAI-Video-Edit streaming server.
++
++Streams an mp4 into the WebSocket endpoint chunk-by-chunk (lockstep: send exactly
++the frames the server asks for, wait for chunk_done, repeat) so no frame is ever
++dropped by the latency governor, then writes the edited frames back out as mp4 and
++reports timing.
++
++Usage:
++  python bench/ws_client.py --video in.mp4 --prompt "..." --out-dir out/run1
++"""
++from __future__ import annotations
++
++import argparse
++import asyncio
++import base64
++import io
++import json
++import statistics
++import time
++from pathlib import Path
++
++import av
++import numpy as np
++import websockets
++from PIL import Image
++
++
++def read_video(path: str, width: int, height: int, max_frames: int) -> tuple[list[Image.Image], float]:
++    frames: list[Image.Image] = []
++    with av.open(path) as c:
++        stream = c.streams.video[0]
++        fps = float(stream.average_rate or 24)
++        for frame in c.decode(stream):
++            img = frame.to_image().convert("RGB").resize((width, height), Image.BICUBIC)
++            frames.append(img)
++            if max_frames and len(frames) >= max_frames:
++                break
++    return frames, fps
++
++
++def jpeg_bytes(img: Image.Image, quality: int = 95) -> bytes:
++    buf = io.BytesIO()
++    img.save(buf, format="JPEG", quality=quality)
++    return buf.getvalue()
++
++
++def write_mp4(path: Path, frames: list[Image.Image], fps: float) -> None:
++    if not frames:
++        return
++    path.parent.mkdir(parents=True, exist_ok=True)
++    w, h = frames[0].size
++    with av.open(str(path), mode="w") as c:
++        st = c.add_stream("libx264", rate=int(round(fps)))
++        st.width, st.height, st.pix_fmt = w, h, "yuv420p"
++        st.options = {"crf": "16"}
++        for img in frames:
++            for pkt in st.encode(av.VideoFrame.from_image(img)):
++                c.mux(pkt)
++        for pkt in st.encode():
++            c.mux(pkt)
++
++
++async def run(args: argparse.Namespace) -> None:
++    out_dir = Path(args.out_dir)
++    out_dir.mkdir(parents=True, exist_ok=True)
++
++    src_frames, src_fps = read_video(args.video, args.width, args.height, args.max_frames)
++    print(f"[client] loaded {len(src_frames)} frames @ {src_fps:.2f} fps from {args.video}", flush=True)
++    jpegs = [jpeg_bytes(f, args.input_quality) for f in src_frames]
++    n_real = len(jpegs)
++    # The server consumes chunks of 1 + 8k frames and never flushes a partial
++    # tail chunk (flush_pending is only reachable with --record-dir), so a clip
++    # whose length is not ≡ 1 (mod 8) stalls the pipeline forever. Pad with
++    # repeats of the last frame (causal model: padding can't affect earlier
++    # frames) and truncate the output back to the real length.
++    pad = (1 - n_real) % 8
++    if pad:
++        jpegs += [jpegs[-1]] * pad
++        print(f"[client] padded {n_real} -> {len(jpegs)} frames (chunk alignment)", flush=True)
++
++    ref_b64 = None
++    if args.ref_image:
++        ref_b64 = "data:image/png;base64," + base64.b64encode(Path(args.ref_image).read_bytes()).decode()
++
++    url = f"ws://{args.host}:{args.port}/ws"
++    out_frames: list[Image.Image] = []
++    chunk_records: list[dict] = []
++
++    async with websockets.connect(url, max_size=None, ping_interval=None) as ws:
++        # wait for the session gate
++        t_wait = time.perf_counter()
++        while True:
++            msg = json.loads(await ws.recv())
++            print(f"[client] <- {msg.get('type')}", flush=True)
++            if msg.get("type") == "session_granted":
++                break
++            if msg.get("type") == "error":
++                raise RuntimeError(msg)
++        print(f"[client] session granted in {time.perf_counter()-t_wait:.1f}s", flush=True)
++
++        start = {
++            "type": "start",
++            "prompt": args.prompt,
++            "width": args.width,
++            "height": args.height,
++            "num_inference_steps": args.steps,
++            "use_pe": False,
++            "seed": args.seed,
++            "kv_reset_frames": 0,
++            "output_quality": args.output_quality,
++            "output_codec": "mjpeg",
++            "input_codec": "mjpeg",
++            # detectors/gates off: we feed a file, not a live camera
++            "gate_enabled": False,
++            "no_person_blank": False,
++            "require_face": False,
++            "person_count_reedit": False,
++            # never drop frames: we pace by hand
++            "max_inflight_chunks": 0,
++            "freeze_kv_on_static": False,
++            "static_diff_thresh": 0.5,
++            "profile_timings": True,
++        }
++        # Bounded KV window. Must be set (not None) for the server to build its
++        # CUDA-graph runner at all — see _maybe_prepare_graph_runner(). The web UI
++        # ships this checked at 8, so leaving it out silently runs everything eager.
++        if args.max_temporal_ids:
++            start["max_temporal_ids"] = args.max_temporal_ids
++        if ref_b64:
++            start["ref_image"] = ref_b64
++        await ws.send(json.dumps(start))
++
++        started = None
++        while started is None:
++            msg = json.loads(await ws.recv())
++            if msg.get("type") == "started":
++                started = msg
++            elif msg.get("type") == "error":
++                raise RuntimeError(msg)
++            else:
++                print(f"[client] <- {msg.get('type')}", flush=True)
++        print(f"[client] started: {json.dumps(started)}", flush=True)
++
++        need = int(started.get("frames_per_next_chunk", 1))
++        last_profile: dict | None = None
++        sent = 0
++        t_all0 = time.perf_counter()
++        pending_meta: dict | None = None
++        chunk_idx = 0
++
++        while sent < len(jpegs):
++            batch = min(need, len(jpegs) - sent)
++            t_c0 = time.perf_counter()
++            for i in range(batch):
++                await ws.send(jpegs[sent + i])
++            sent += batch
++
++            # drain until chunk_done
++            got_done = False
++            n_out_before = len(out_frames)
++            while not got_done:
++                raw = await asyncio.wait_for(ws.recv(), timeout=args.timeout)
++                if isinstance(raw, bytes):
++                    if pending_meta is not None:
++                        out_frames.append(Image.open(io.BytesIO(raw)).convert("RGB"))
++                        pending_meta = None
++                    continue
++                msg = json.loads(raw)
++                mt = msg.get("type")
++                if mt == "output_frame":
++                    pending_meta = msg
++                    if msg.get("profile"):
++                        last_profile = msg["profile"]
++                elif mt == "chunk_done":
++                    got_done = True
++                    need = max(1, int(msg.get("next_chunk_needs") or need))
++                elif mt == "chunk_start":
++                    pass
++                elif mt in ("error",):
++                    raise RuntimeError(msg)
++                else:
++                    print(f"[client] <- {mt} {json.dumps(msg)[:200]}", flush=True)
++
++            dt = time.perf_counter() - t_c0
++            n_new = len(out_frames) - n_out_before
++            chunk_records.append({"chunk": chunk_idx, "frames_in": batch, "frames_out": n_new,
++                                  "wall_s": dt, "fps": n_new / dt if dt > 0 else 0.0})
++            print(f"[client] chunk {chunk_idx}: in={batch} out={n_new} "
++                  f"{dt*1000:.0f}ms -> {n_new/dt if dt else 0:.2f} fps", flush=True)
++            chunk_idx += 1
++
++        total = time.perf_counter() - t_all0
++
++    out_frames = out_frames[:n_real]
++
++    # steady-state = drop the first chunk (init/compile) from the average
++    steady = chunk_records[1:] or chunk_records
++    summary = {
++        "video": args.video,
++        "prompt": args.prompt,
++        "resolution_requested": f"{args.width}x{args.height}",
++        "resolution": f"{started.get('width')}x{started.get('height')}",
++        "steps": args.steps,
++        "frames_in": len(jpegs),
++        "frames_out": len(out_frames),
++        "total_wall_s": round(total, 3),
++        "overall_fps": round(len(out_frames) / total, 3) if total else 0,
++        "chunk0_wall_s": round(chunk_records[0]["wall_s"], 3) if chunk_records else None,
++        "steady_fps_mean": round(sum(c["frames_out"] for c in steady) / sum(c["wall_s"] for c in steady), 3),
++        "steady_chunk_ms_median": round(1000 * statistics.median(c["wall_s"] for c in steady), 1),
++        "max_temporal_ids": args.max_temporal_ids or None,
++        # server-side view: what the pipeline can actually sustain once frames
++        # overlap, without this client's lockstep send/decode overhead
++        "server_chunk_s": (last_profile or {}).get("total_server_chunk_s"),
++        "server_fps": (round(8 / last_profile["total_server_chunk_s"], 2)
++                       if last_profile and last_profile.get("total_server_chunk_s") else None),
++        "graph_path": (last_profile or {}).get("graph_path", 0),
++        "stages_s": {k: (last_profile or {}).get(k) for k in
++                     ("vae_encode_s", "dit_denoise_s", "kv_store_s", "vae_decode_s", "jpeg_encode_s")},
++        "chunks": chunk_records,
++    }
++    if args.out_file:
++        # results-only mode: a single mp4 at the requested path, nothing else
++        if len(out_frames) < n_real:
++            raise RuntimeError(f"incomplete: {len(out_frames)}/{n_real} frames")
++        write_mp4(Path(args.out_file), out_frames[:n_real], src_fps)
++        print(f"[client] wrote {args.out_file} ({n_real} frames)", flush=True)
++        return
++
++    # timing first — a video-writing failure must never cost us the measurement
++    (out_dir / "timing.json").write_text(json.dumps(summary, indent=2))
++    print(json.dumps({k: v for k, v in summary.items() if k != "chunks"}, indent=2), flush=True)
++
++    write_mp4(out_dir / "output.mp4", out_frames, src_fps)
++    if out_frames:
++        # the server snaps the requested size to its alignment (e.g. 368 -> 360),
++        # so pair against the size that actually came back
++        ow, oh = out_frames[0].size
++        src_matched = [f if f.size == (ow, oh) else f.resize((ow, oh), Image.BICUBIC)
++                       for f in src_frames[: len(out_frames)]]
++        write_mp4(out_dir / "input.mp4", src_matched, src_fps)
++        pairs = [Image.fromarray(np.concatenate(
++            [np.asarray(src_matched[i]), np.asarray(out_frames[i])], axis=1))
++            for i in range(len(out_frames))]
++        write_mp4(out_dir / "side_by_side.mp4", pairs, src_fps)
++    print(f"[client] wrote {out_dir}/output.mp4 ({len(out_frames)} frames)", flush=True)
++
++
++def main() -> None:
++    p = argparse.ArgumentParser()
++    p.add_argument("--video", required=True)
++    p.add_argument("--prompt", default="Change the person's clothes into a red hoodie.")
++    p.add_argument("--ref-image", default=None)
++    p.add_argument("--host", default="127.0.0.1")
++    p.add_argument("--port", type=int, default=8080)
++    p.add_argument("--width", type=int, default=840)
++    p.add_argument("--height", type=int, default=480)
++    p.add_argument("--steps", type=int, default=2)
++    p.add_argument("--seed", type=int, default=42)
++    p.add_argument("--max-frames", type=int, default=97)
++    p.add_argument("--input-quality", type=int, default=95)
++    p.add_argument("--output-quality", type=int, default=95)
++    p.add_argument("--max-temporal-ids", type=int, default=0,
++                   help="Bounded KV window. 0/unset = server default (None), which "
++                        "disables the CUDA-graph runner. The web UI ships 8.")
++    p.add_argument("--timeout", type=float, default=600.0)
++    p.add_argument("--out-dir", default="bench/out")
++    p.add_argument("--out-file", default=None,
++                   help="Write ONLY the edited video to this mp4 path (no input/side_by_side/timing).")
++    asyncio.run(run(p.parse_args()))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/deploy/.env.local b/deploy/.env.local
+new file mode 100644
+index 0000000..e232644
+--- /dev/null
++++ b/deploy/.env.local
+@@ -0,0 +1,10 @@
++# A100 (sm_80) profile used for the RefGAP paper.
++# joyomni_ops is built with JOYOMNI_OPS_NO_FP8=1 (setup_env.sh), so the FP8 GEMM and SageAttention paths must be off;
++# attention falls back to SDPA/cuDNN. On sm_89+ GPUs you may rebuild with FP8, but the paper numbers use this profile.
++JOYOMNI_FP8_IMG=0
++JOYOMNI_FP8_TXT=0
++JOYOMNI_SAGE_ATTN=0
++JOYOMNI_CUDA_GRAPH=1
++JOYOMNI_TXT_PARALLEL=1
++JOYOMNI_DEVICE=cuda:0
++JOYOMNI_HOST=127.0.0.1
+diff --git a/deploy/run_server.sh b/deploy/run_server.sh
+index bb47f8f..2fc10bd 100755
+--- a/deploy/run_server.sh
++++ b/deploy/run_server.sh
+@@ -34,11 +34,12 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
+ mkdir -p "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$CUDA_CACHE_PATH"
+ 
+ export PYTHONUNBUFFERED=1
+-export PYTHONPATH="$HERE"
++export PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}"   # keep caller paths (joyai_ft/pylib provides peft for LoRA serving)
+ 
+ export JOYOMNI_FP8_IMG="${JOYOMNI_FP8_IMG:-1}"
+ export JOYOMNI_FP8_TXT="${JOYOMNI_FP8_TXT:-1}"
+-export JOYOMNI_CUDA_GRAPH="${JOYOMNI_CUDA_GRAPH:-1}"
++# JOYOMNI_CUDA_GRAPH_OVERRIDE 优先于 .env.local (批量脚本用来关 graph capture)
++export JOYOMNI_CUDA_GRAPH="${JOYOMNI_CUDA_GRAPH_OVERRIDE:-${JOYOMNI_CUDA_GRAPH:-1}}"
+ export JOYOMNI_SAGE_ATTN="${JOYOMNI_SAGE_ATTN:-1}"
+ export JOYOMNI_TXT_PARALLEL="${JOYOMNI_TXT_PARALLEL:-1}"
+ 
+diff --git a/deploy/xvideo/models/dit/dit.py b/deploy/xvideo/models/dit/dit.py
+index 3034ce6..1488875 100644
+--- a/deploy/xvideo/models/dit/dit.py
++++ b/deploy/xvideo/models/dit/dit.py
+@@ -38,6 +38,7 @@ NORM_EPS = 1e-6
+ NUM_MODULATION_CHUNKS = 6
+ 
+ SELF_ATTN_MODE_REF_IMAGE_CACHE = "ref_image_cache"
++VISUAL_SOURCE_ID_HOOK = None  # optional callable(visual_source_id) used by token-gated LoRA serving (JOYOMNI_LORA_GATE)
+ 
+ 
+ def _env_on(name: str) -> bool:
+@@ -158,6 +159,307 @@ def _sdpa_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor)
+     return out.transpose(1, 2)
+ 
+ 
++# ===================== 参考注意力引导(Reference-Attention Steering, 实验 hook) =====================
++# JOY_STEER_FILE=<txt>: 每次前向读一行 "b,layers,mode" (b: logit 偏置; layers: all|0-9|10-19|6-13|逗号列表;
++#   mode: head=只对驱动头 mask 内的噪声 query, all=全部噪声 query). 文件不存在/为空/b=0 → 逐位原路径。
++# JOY_STEER_MASK_FILE=<txt>: 驱动头 mask 视频路径(逐条请求热切换); 取全帧并集, 下采样到 token 网格, 膨胀 1 格。
++_STEER = {"layer": None, "segs": {}, "patch": None, "nq_noisy": None, "cfg": None, "cfg_mtime": None,
++          "mask": None, "mask_path": None, "mask_mtime": None, "kv": {}, "refmask": None, "refmask_key": None,
++          "diag": None, "diag_name": None, "name_mtime": None}
++# v2 (2026-08-29): cfg 串支持 key=val 扩展 —— tau=<f>,tmode=query|head|layer (目标质量引导, 忽略 b), taumin/bmax,
++#   kmask=1 (ref key 只取 JOY_STEER_REFMASK_FILE 指向的 ref 头区 png), diag=<dir> (每 clip 落 ρ 统计 json; clip 名取自驱动 mask 路径).
++#   steer 层改为逐 head 显式 softmax 注意力 (fp32 logits), 可精确得到 ρ = 编辑区 query 对 ref token 的注意力质量.
++
++def _steer_cfg():
++    f = os.environ.get("JOY_STEER_FILE", "")
++    if not f or not os.path.exists(f):
++        return None
++    try:
++        mt = os.path.getmtime(f)
++        if _STEER["cfg_mtime"] != mt:
++            txt = open(f).read().strip()
++            _STEER["cfg_mtime"] = mt
++            if not txt:
++                _STEER["cfg"] = None
++            else:
++                parts = [x.strip() for x in txt.split(",")]
++                pos = [x for x in parts if "=" not in x]; kv = dict(x.split("=", 1) for x in parts if "=" in x)
++                b, layers, mode = (pos + ["all", "head"])[:3]
++                b = float(b)
++                if layers == "all": ls = set(range(64))
++                elif "-" in layers: a_, b_ = layers.split("-"); ls = set(range(int(a_), int(b_) + 1))
++                else: ls = set(int(x) for x in layers.split(";") if x)
++                _STEER["kv"] = {"tau": float(kv["tau"]) if "tau" in kv else None, "tmode": kv.get("tmode", "query"),
++                                "taumin": float(kv.get("taumin", 0.0)), "bmax": float(kv.get("bmax", 8.0)),
++                                "kmask": int(kv.get("kmask", 0)), "diag": kv.get("diag"), "qmap": int(kv.get("qmap", 0)), "gamma": float(kv.get("gamma", 0.4)), "rneg": float(kv.get("rneg", 0.0)),
++                                "tmax": float(kv["tmax"]) if "tmax" in kv else None, "rdist": int(kv.get("rdist", 0)),   # rdist=1: 诊断时再落 ref token 内分布 (熵 / 头部 mask 内质量占比)
++
++                                "cfix": float(kv["cfix"]) if "cfix" in kv else None, "kd": float(kv.get("kd", 1.0)), "vd": float(kv.get("vd", 1.0)), "dip": float(kv.get("dip", 1.0)),   # rebuttal: keep 侧常数 / GRAG-DCAG 参考 K,V 缩放 / Diptych 权重 ×λ   # tmax: 只在 timestep<=tmax 的步加偏置 (跳过高噪早期步)
++                                "bfile": kv.get("bfile"), "bscale": float(kv.get("bscale", 1.0)),   # bfile=<.pt>: 训练学到的门控 b[l,h] (training/gap_gate.py; ckpt["gate"] 或裸张量), 逐层逐头常数偏置 ×bscale, 忽略位置参数 b
++                                "bdir": kv.get("bdir"),
++                                "saas": int(kv.get("saas", 0)), "saasxi": float(kv.get("saasxi", 1.0)), "saasprev": int(kv.get("saasprev", 0)), "tend": int(kv["tend"]) if "tend" in kv else None, "kvedit": int(kv.get("kvedit", 0))}   # rebuttal 11-09: SaaS (ICCV25) 搬到参考图, 同 tools/imgedit/flux2_steer.py; 输入图 = 源视频 token (SOURCE_ID_EDIT_CONDITION); tend = 每个时间块内的步窗   # bdir=<.pt>: 逐头方向 dir[l,h] (探针 −t 归一化, 均值|dir|=1), 与 tmode=powerlayer 联用: bias = γ·ln(1/ρ_layer)·dir[l,h] (规则 b, 2026-10-28)
++                if _STEER["kv"]["bdir"]:
++                    _bd = torch.load(_STEER["kv"]["bdir"], map_location="cpu"); _bd = _bd["dir"] if isinstance(_bd, dict) else _bd
++                    _STEER["bdir_t"] = _bd.float(); print(f"[steer] bdir {_STEER['kv']['bdir']} shape {tuple(_bd.shape)} mean|dir| {float(_bd.float().abs().mean()):.3f}")
++                else:
++                    _STEER["bdir_t"] = None
++                if _STEER["kv"]["bfile"]:
++                    _bg = torch.load(_STEER["kv"]["bfile"], map_location="cpu")
++                    # rebuttal 11-07 逐层静态两侧常数: dict 里可选 "keep" [L] = 非编辑区 query 对 ref 列的逐层常数 (−c_l); 旧 bfile 无此键 → None, 行为不变
++                    _STEER["bkeep"] = _bg["keep"].float() if isinstance(_bg, dict) and "keep" in _bg else None
++                    _bg = _bg["gate"] if isinstance(_bg, dict) else _bg
++                    _STEER["bgate"] = _bg.float() * _STEER["kv"]["bscale"]; print(f"[steer] bfile {_STEER['kv']['bfile']} shape {tuple(_bg.shape)} layer-mean {[round(float(x), 2) for x in _bg.float().mean(1)]}" + (f" keep {[round(float(x), 2) for x in _STEER['bkeep']]}" if _STEER["bkeep"] is not None else ""))
++                else:
++                    _STEER["bgate"] = None; _STEER["bkeep"] = None
++                active = b != 0.0 or _STEER["kv"]["tau"] is not None or _STEER["kv"]["diag"] or _STEER["kv"]["tmode"] in ("power", "powerlayer") or _STEER["kv"]["rneg"] > 0 or _STEER["kv"]["cfix"] is not None or _STEER["kv"]["kd"] != 1.0 or _STEER["kv"]["vd"] != 1.0 or _STEER["kv"]["dip"] != 1.0 or _STEER["kv"]["bfile"] or _STEER["kv"]["saas"]
++                _STEER["bias_active"] = bool(active)   # kvedit=1 (rebuttal 11-09): KV-Edit 保持侧, 见 _kvedit_forward; 只开 kvedit 时 cfg 仍激活但不走显式偏置注意力
++                _STEER["cfg"] = (b, ls, mode.strip()) if (active or _STEER["kv"]["kvedit"]) else None
++                _STEER["diag"] = {} if _STEER["kv"]["diag"] else None
++    except Exception as e:  # 配置坏了就当关闭, 不能把服务弄挂
++        print(f"[steer] bad cfg: {e!r}"); _STEER["cfg"] = None
++    return _STEER["cfg"]
++
++def _steer_flush_diag():
++    d = _STEER.get("diag"); kv = _STEER.get("kv") or {}
++    if not d or not kv.get("diag") or not _STEER.get("diag_name"):
++        return
++    try:
++        import json
++        os.makedirs(kv["diag"], exist_ok=True)
++        out = {"name": _STEER["diag_name"], "cfg": str(_STEER["cfg"]), "kv": kv, "layers": {str(k): v for k, v in sorted(d.items())}}
++        with open(os.path.join(kv["diag"], _STEER["diag_name"] + ".json"), "w") as f:
++            json.dump(out, f)
++        if _STEER.get("qmap"):
++            import numpy as _np
++            _g = next(iter(_STEER["qmap"].values()))[0].shape
++            _np.savez(os.path.join(kv["diag"], _STEER["diag_name"] + "_qmap.npz"), grid=_np.array(_g), **{f"L{k}": v[0] / max(v[1], 1) for k, v in _STEER["qmap"].items()}); _STEER["qmap"] = {}
++    except Exception as e:
++        print(f"[steer] diag flush failed: {e!r}")
++    _STEER["diag"] = {}
++
++def _steer_query_mask(h: int, w: int, device) -> Optional[torch.Tensor]:
++    """驱动头 mask → (h*w,) bool. 无 mask 文件时返回 None(退化为 all). 路径变化 = 新 clip: 先把上一条的 diag 落盘."""
++    f = os.environ.get("JOY_STEER_MASK_FILE", "")
++    if not f or not os.path.exists(f):
++        return None
++    path = open(f).read().strip()
++    name = os.path.splitext(os.path.basename(path))[0] if path else None
++    if name and name != _STEER.get("diag_name"):
++        _steer_flush_diag(); _STEER["diag_name"] = name
++    if not path or not os.path.exists(path):
++        return None
++    key = (path, h, w)
++    if _STEER["mask_path"] != key:
++        import cv2, numpy as np
++        cap = cv2.VideoCapture(path); acc = None
++        while True:
++            ok, fr = cap.read()
++            if not ok: break
++            g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
++            acc = g if acc is None else np.maximum(acc, g)
++        cap.release()
++        if acc is None:
++            return None
++        m = cv2.resize(acc.astype(np.float32) / 255.0, (w, h), interpolation=cv2.INTER_AREA)
++        m = (m > 0.05).astype(np.float32)
++        m = cv2.dilate(m, np.ones((3, 3), np.float32))
++        _STEER["mask"] = torch.from_numpy(m.reshape(-1) > 0.5)
++        _STEER["mask_path"] = key
++    return _STEER["mask"].to(device)
++
++def _steer_ref_mask(ref_len: int, device) -> Optional[torch.Tensor]:
++    """JOY_STEER_REFMASK_FILE → ref 头区 png → (ref_len,) bool. ref token 网格按 png 宽高比推断 (h*w == ref_len), 推不出则 None."""
++    f = os.environ.get("JOY_STEER_REFMASK_FILE", "")
++    if not f or not os.path.exists(f):
++        return None
++    path = open(f).read().strip()
++    if not path or not os.path.exists(path):
++        return None
++    key = (path, ref_len)
++    if _STEER["refmask_key"] != key:
++        import numpy as np
++        from PIL import Image
++        im = np.asarray(Image.open(path).convert("L")).astype(np.float32) / 255.0
++        H0, W0 = im.shape; best = None
++        for h in range(1, ref_len + 1):
++            if ref_len % h == 0:
++                w = ref_len // h; err = abs((h / w) - (H0 / W0))
++                if best is None or err < best[0]: best = (err, h, w)
++        if best is None or best[0] > 0.25:
++            print(f"[steer] refmask: cannot infer grid for ref_len={ref_len} aspect={H0/W0:.2f}"); _STEER["refmask"] = None
++        else:
++            import cv2
++            _, h, w = best
++            g = cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA); g = (g > 0.05).astype(np.float32); g = cv2.dilate(g, np.ones((3, 3), np.float32))
++            _STEER["refmask"] = torch.from_numpy(g.reshape(-1) > 0.5)
++            print(f"[steer] refmask grid=({h},{w}) head tokens {int(_STEER['refmask'].sum())}/{ref_len}")
++        _STEER["refmask_key"] = key
++    return _STEER["refmask"].to(device) if _STEER["refmask"] is not None else None
++
++def _steer_solve_bias(logit_rho: torch.Tensor, kv: dict) -> torch.Tensor:
++    """logit_rho: [H, Q] (编辑区 query). 返回偏置 [H, Q]. tmode=query 逐元素; head 每 head 标量; layer 全局标量 (二分)."""
++    t = kv["tau"]; lo_, hi_ = kv["taumin"], kv["bmax"]; mode = kv.get("tmode", "query")
++    if mode in ("power", "powerlayer"):                      # b = γ·ln(1/ρ)
++        g = kv.get("gamma", 0.4)
++        if mode == "power":
++            b = g * torch.nn.functional.softplus(-logit_rho)
++        else:
++            b = torch.full_like(logit_rho, float(g * torch.log(1.0 / torch.sigmoid(logit_rho).mean().clamp(min=1e-6))))
++        return b.clamp(min=lo_, max=hi_)
++    if mode == "query":
++        target = math.log(t / (1 - t))
++        return (target - logit_rho).clamp(min=lo_, max=hi_)
++    red = (0, 1) if mode == "layer" else (1,)
++    shape = (1, 1) if mode == "layer" else (logit_rho.shape[0], 1)
++    lo = torch.full(shape, lo_, device=logit_rho.device); hi = torch.full(shape, hi_, device=logit_rho.device)
++    for _ in range(20):
++        mid = (lo + hi) / 2
++        m = torch.sigmoid(logit_rho + mid).mean(dim=red, keepdim=True)
++        lo = torch.where(m < t, mid, lo); hi = torch.where(m < t, hi, mid)
++    return ((lo + hi) / 2).expand_as(logit_rho)
++
++def _steer_note_clip():
++    """mode!=head 时也要从 JOY_STEER_MASK_FILE 取 clip 名 (diag 落盘键), 否则 diag 永远不落盘."""
++    f = os.environ.get("JOY_STEER_MASK_FILE", "")
++    if not f or not os.path.exists(f):
++        return
++    path = open(f).read().strip()
++    name = os.path.splitext(os.path.basename(path))[0] if path else None
++    if name and name != _STEER.get("diag_name"):
++        _steer_flush_diag(); _STEER["diag_name"] = name
++
++def _steered_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, b: float, mode: str) -> torch.Tensor:
++    """steer 层: 逐 head 显式注意力. 对 [编辑区 query × ref key(可选头区)] 加偏置 (b 或 tau 求解), 记录 ρ. q/k/v: [B, L, H, D]."""
++    segs = _STEER["segs"].get(_STEER["layer"], [])
++    off = 0; ref_rng = None
++    for cid, ln in segs:
++        if cid == -1: ref_rng = (off, off + ln)
++        off += ln
++    if ref_rng is None or query.shape[0] != 1 or ref_rng[1] > key.shape[1]:   # segs 与本次 key 不一致(ref 段越界) → 本次无 ref, 原路径
++        return _flash_attention4(query, key, value)
++    kv = _STEER["kv"]; Lq, Lk, H, D = query.shape[1], key.shape[1], query.shape[2], query.shape[3]
++    nq = _STEER["nq_noisy"] or Lq
++    qsel = torch.zeros(Lq, dtype=torch.bool, device=query.device); qsel[:nq] = True
++    if mode == "head" and _STEER["patch"] is not None:
++        _, h, w = _STEER["patch"]
++        m = _steer_query_mask(h, w, query.device)
++        if m is not None and m.numel() == nq:
++            qsel[:nq] = m
++    refcols = torch.zeros(Lk, dtype=torch.bool, device=query.device); refcols[ref_rng[0]:ref_rng[1]] = True
++    if kv.get("kmask"):
++        rm = _steer_ref_mask(ref_rng[1] - ref_rng[0], query.device)
++        if rm is not None and rm.numel() == ref_rng[1] - ref_rng[0]:
++            refcols[ref_rng[0]:ref_rng[1]] = rm
++    in_layer = _STEER["layer"] in _STEER["cfg"][1]
++    want_bias = in_layer and (b != 0.0 or kv.get("tau") is not None or kv.get("tmode") in ("power", "powerlayer") or kv.get("rneg", 0.0) > 0 or kv.get("cfix") is not None or kv.get("kd", 1.0) != 1.0 or kv.get("vd", 1.0) != 1.0 or kv.get("dip", 1.0) != 1.0 or kv.get("bfile"))
++    if want_bias and kv.get("tmax") is not None and _STEER.get("t") is not None and _STEER["t"] > kv["tmax"]: want_bias = False   # 高噪步不推
++    if kv.get("saas"):   # 步序号: 每个时间块内 t 递减; t 变大 = 新块/新 clip 开头 → 清零 (同 flux2_steer 的 saas_step / 累计)
++        _t = _STEER.get("t")
++        if _t != _STEER.get("saas_lastt"):
++            if _STEER.get("saas_lastt") is None or (_t is not None and _t > _STEER["saas_lastt"]):
++                _STEER["saas_step"] = 0; _STEER["saas_cin"] = 0.0; _STEER["saas_cref"] = 0.0; _STEER["saas_cs"] = None
++            else: _STEER["saas_step"] = _STEER.get("saas_step", 0) + 1
++            _STEER["saas_lastt"] = _t
++        want_bias = in_layer and (kv.get("tend") is None or _STEER.get("saas_step", 0) < kv["tend"])
++    want_diag = _STEER["diag"] is not None
++    if want_diag and mode != "head": _steer_note_clip()
++    if not want_bias and not want_diag:
++        return _flash_attention4(query, key, value)
++    scale = 1.0 / math.sqrt(D)
++    q = query.float()[0].permute(1, 0, 2); k = key.float()[0].permute(1, 0, 2); v = value[0].permute(1, 0, 2)   # [H, L, D]
++    if want_bias and (kv.get("kd", 1.0) != 1.0 or kv.get("vd", 1.0) != 1.0):   # GRAG/DCAG 式外部基线 (rebuttal): 参考列 K/V 绕均值缩放偏差, 作用于全部 query
++        _ri = refcols.nonzero(as_tuple=True)[0]; _km = k[:, _ri].mean(1, keepdim=True); k = k.clone(); k[:, _ri] = _km + kv["kd"] * (k[:, _ri] - _km)
++        _vf = v.float(); _vm = _vf[:, _ri].mean(1, keepdim=True); _vf[:, _ri] = _vm + kv["vd"] * (_vf[:, _ri] - _vm); v = _vf.to(value.dtype)
++    qidx = qsel.nonzero(as_tuple=True)[0]
++    S = torch.einsum("hqd,hkd->hqk", q, k) * scale                    # [H, Lq, Lk] fp32
++    Ssel = S[:, qidx]                                                  # [H, Q, Lk]
++    lse_ref = torch.logsumexp(Ssel[:, :, refcols], dim=-1); lse_rest = torch.logsumexp(Ssel[:, :, ~refcols], dim=-1)
++    logit_rho = lse_ref - lse_rest                                     # [H, Q]
++    if want_diag:
++        rho = torch.sigmoid(logit_rho)
++        rest_rows = torch.zeros(Lq, dtype=torch.bool, device=query.device); rest_rows[:nq] = True; rest_rows &= ~qsel
++        ridx = rest_rows.nonzero(as_tuple=True)[0]
++        if ridx.numel() > 0:
++            Sr = S[:, ridx]; rr = torch.sigmoid(torch.logsumexp(Sr[:, :, refcols], -1) - torch.logsumexp(Sr[:, :, ~refcols], -1)).mean()
++        else:
++            rr = torch.tensor(float("nan"))
++        ent = _STEER["diag"].setdefault(_STEER["layer"], {"edit": [], "rest": [], "edit_heads": [], "bias": []})
++        ent["edit"].append(float(rho.mean())); ent["rest"].append(float(rr)); ent["edit_heads"].append([round(float(x), 4) for x in rho.mean(1)])
++        if kv.get("rdist"):   # ref token 内分布 (2026-10-27): 编辑区 query 在 ref 列内的 softmax → 归一化熵 / 有效 token 数 / 落在 ref 头部 mask 内的质量占比 (与面积占比对比); rest query 同算
++            _rc = refcols.nonzero(as_tuple=True)[0]; _R = _rc.numel()
++            _rm = _steer_ref_mask(ref_rng[1] - ref_rng[0], query.device) if not kv.get("kmask") else None
++            if _rm is not None and _rm.numel() != _R: _rm = None
++            def _rd(Srows):   # Srows [H, Q', Lk] → (ent_norm, eff_tokens, face_frac, face_frac_rho_weighted)
++                Pr = torch.softmax(Srows[:, :, _rc], dim=-1)                                   # [H, Q', R]
++                Hn = -(Pr * torch.log(Pr.clamp(min=1e-12))).sum(-1)                           # [H, Q']
++                ff = Pr[:, :, _rm].sum(-1) if _rm is not None else torch.full_like(Hn, float("nan"))
++                rw = torch.sigmoid(torch.logsumexp(Srows[:, :, refcols], -1) - torch.logsumexp(Srows[:, :, ~refcols], -1))
++                return float(Hn.mean() / math.log(max(_R, 2))), float(torch.exp(Hn).mean()), float(ff.mean()), float((ff * rw).sum() / rw.sum().clamp(min=1e-9))
++            _e = _rd(Ssel); _r = _rd(S[:, ridx]) if ridx.numel() > 0 else (float("nan"),) * 4
++            rd = ent.setdefault("rdist", {"R": _R, "face_area": float(_rm.float().mean()) if _rm is not None else None, "edit_ent": [], "edit_eff": [], "edit_face": [], "edit_face_w": [], "rest_ent": [], "rest_eff": [], "rest_face": [], "rest_face_w": []})
++            for _k, _v in zip(("edit_ent", "edit_eff", "edit_face", "edit_face_w"), _e): rd[_k].append(round(_v, 5))
++            for _k, _v in zip(("rest_ent", "rest_eff", "rest_face", "rest_face_w"), _r): rd[_k].append(round(_v, 5))
++        if kv.get("qmap") and _STEER["patch"] is not None:   # 逐 query ρ 图: [H,Q] → 对 head 平均 → (f,h,w) → 对 f 平均 → (h,w), 按层累加 (无外部 mask 消融)
++            import numpy as _np
++            _f, _h, _w = _STEER["patch"]; _v = rho.mean(0).float().cpu().numpy()
++            if _v.size == _f * _h * _w:
++                _v = _v.reshape(_f, _h, _w).mean(0); _acc = _STEER.setdefault("qmap", {}).setdefault(_STEER["layer"], [_np.zeros_like(_v), 0]); _acc[0] += _v; _acc[1] += 1
++    if want_bias:
++        if kv.get("bfile") and _STEER.get("bgate") is not None:       # 训练学到的 b[l,h] → [H, Q] 常数
++            bias = _STEER["bgate"][_STEER["layer"]].to(logit_rho.device)[:, None].expand_as(logit_rho)
++        elif kv.get("saas"):   # SaaS: ln(ξ·α), α = 编辑区 query 对源视频 token 的注意力质量 / 对参考 token 的质量; saasprev=1: 此前各步各层累计 (块内), 第 0 步不加
++            n0 = off + nq; ns = int(_STEER.get("nsrc", 0)); _ok = ns > 0 and Lk == off + Lq and n0 + ns <= Lk
++            if _ok:
++                _tot = torch.logsumexp(Ssel, dim=-1); m_in = torch.exp(torch.logsumexp(Ssel[:, :, n0:n0 + ns], dim=-1) - _tot).sum(); m_ref = torch.exp(lse_ref - _tot).sum()
++                if kv.get("saasprev"):
++                    st = _STEER.get("saas_step", 0)
++                    if _STEER.get("saas_cs") != st: _STEER["saas_cs"] = st; _STEER["saas_prev"] = (_STEER.get("saas_cin", 0.0), _STEER.get("saas_cref", 0.0))
++                    _STEER["saas_cin"] = _STEER.get("saas_cin", 0.0) + float(m_in); _STEER["saas_cref"] = _STEER.get("saas_cref", 0.0) + float(m_ref); pv = _STEER["saas_prev"]
++                    la = math.log(pv[0] / pv[1]) + math.log(kv["saasxi"]) if pv[1] > 0 else 0.0
++                else: la = float(torch.log(m_in / m_ref.clamp(min=1e-12))) + math.log(kv["saasxi"])
++            else: la = 0.0
++            if not _STEER.get("saas_printed"): _STEER["saas_printed"] = 1; print(f"[steer] saas: off={off} nq={nq} nsrc={ns} Lq={Lq} Lk={Lk} ok={_ok} la={la:.3f}", flush=True)
++            bias = torch.full_like(logit_rho, la)
++        else:
++            bias = _steer_solve_bias(logit_rho, kv) if (kv.get("tau") is not None or kv.get("tmode") in ("power", "powerlayer")) else torch.full_like(logit_rho, b)   # [H, Q]
++            if kv.get("bdir") and _STEER.get("bdir_t") is not None:   # 规则 b: 逐头方向 × 该层 GAP 幅度 (方向可为负 = 压该头)
++                bias = bias * _STEER["bdir_t"][_STEER["layer"]].to(bias.device)[:, None]
++        if want_diag: _STEER["diag"][_STEER["layer"]]["bias"].append(float(bias.mean()))
++        S[:, qidx.unsqueeze(1), refcols.nonzero(as_tuple=True)[0].unsqueeze(0)] += bias.unsqueeze(-1)
++        if kv.get("cfix") is not None:                   # 两侧都固定 (rebuttal): 非编辑区 noisy query 对 ref 列统一 -c
++            rest_rows2 = torch.zeros(Lq, dtype=torch.bool, device=query.device); rest_rows2[:nq] = True; rest_rows2 &= ~qsel
++            ridx2 = rest_rows2.nonzero(as_tuple=True)[0]
++            if ridx2.numel() > 0: S[:, ridx2.unsqueeze(1), refcols.nonzero(as_tuple=True)[0].unsqueeze(0)] -= float(kv["cfix"])
++        elif kv.get("bfile") and _STEER.get("bkeep") is not None:   # 逐层静态 keep 常数 (rebuttal 11-07, bfile dict 的 "keep")
++            rest_rows2 = torch.zeros(Lq, dtype=torch.bool, device=query.device); rest_rows2[:nq] = True; rest_rows2 &= ~qsel
++            ridx2 = rest_rows2.nonzero(as_tuple=True)[0]
++            if ridx2.numel() > 0: S[:, ridx2.unsqueeze(1), refcols.nonzero(as_tuple=True)[0].unsqueeze(0)] -= float(_STEER["bkeep"][_STEER["layer"]])
++        elif kv.get("rneg", 0.0) > 0:                      # 对偶 GAP: 非编辑区 noisy query 按自身赤字对 ref 列反向偏置 (层级均值)
++            rest_rows2 = torch.zeros(Lq, dtype=torch.bool, device=query.device); rest_rows2[:nq] = True; rest_rows2 &= ~qsel
++            ridx2 = rest_rows2.nonzero(as_tuple=True)[0]
++            if ridx2.numel() > 0:
++                Sr2 = S[:, ridx2]; rho_r = torch.sigmoid(torch.logsumexp(Sr2[:, :, refcols], -1) - torch.logsumexp(Sr2[:, :, ~refcols], -1)).mean()
++                S[:, ridx2.unsqueeze(1), refcols.nonzero(as_tuple=True)[0].unsqueeze(0)] -= float(kv["rneg"] * torch.log(1.0 / rho_r.clamp(min=1e-6)))
++    P = torch.softmax(S, dim=-1).to(value.dtype)                        # [H, Lq, Lk]
++    if want_bias and kv.get("dip", 1.0) != 1.0:   # Diptych 官方规则 (rebuttal): noisy query 对参考列的 softmax 后权重 ×λ, 不重归一化
++        _ri = refcols.nonzero(as_tuple=True)[0]; P[:, :nq, _ri] = P[:, :nq, _ri] * kv["dip"]
++    out = torch.einsum("hqk,hkd->hqd", P, v)                            # [H, Lq, D]
++    return out.permute(1, 0, 2).unsqueeze(0).to(query.dtype)
++
++def _attention_maybe_steered(query, key, value):
++    cfg = _steer_cfg()
++    km = _STEER.get("kv_mode")
++    if km is not None:   # KV-Edit: rec = 源视频加噪前向, 缓存背景噪声 token 的 K/V (全部层); rep = 编辑前向, 背景位置 K/V 换缓存. key = [缓存前缀 off | 噪声 nq | 源视频 | 文本], off = Lk − Lq
++        pos = _STEER["kv_bgt"].to(key.device) + (key.shape[1] - query.shape[1])
++        if km == "rec":
++            _STEER["kv_cache"][_STEER["layer"]] = (key[:, pos].clone(), value[:, pos].clone())
++            return _flash_attention4(query, key, value)
++        ck, cv = _STEER["kv_cache"][_STEER["layer"]]; key = key.clone(); value = value.clone(); key[:, pos] = ck; value[:, pos] = cv
++    if cfg is not None and _STEER.get("bias_active", True) and (_STEER["layer"] in cfg[1] or _STEER["diag"] is not None):
++        return _steered_attention(query, key, value, cfg[0], cfg[2])
++    return _flash_attention4(query, key, value)
++
++
+ def _flash_attention4(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+     global _FA4_DISABLED
+     original_dtype = query.dtype
+@@ -459,7 +761,8 @@ class MMDoubleStreamBlock(nn.Module):
+             k = torch.cat([cached_key, k], dim=1)
+             v = torch.cat([cached_value, v], dim=1)
+ 
+-        attn = _flash_attention4(q, k, v)
++        _STEER["layer"] = layer_idx
++        attn = _attention_maybe_steered(q, k, v)
+         attn = attn.flatten(2, 3)
+         if skip_text_stream:
+             img_attn = attn
+@@ -742,6 +1045,7 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
+             return []
+         selected_chunk_ids = self._kv_cache_selected_chunk_ids or []
+         layer_entries = []
++        segs = []
+         for selected_chunk_id in selected_chunk_ids:
+             chunk_store = scope_store.get(selected_chunk_id)
+             if chunk_store is None:
+@@ -749,6 +1053,9 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
+             entry = chunk_store.get(layer_idx)
+             if entry is not None:
+                 layer_entries.append(entry)
++                if entry.get("key") is not None:
++                    segs.append((int(selected_chunk_id), int(entry["key"].shape[1])))
++        _STEER["segs"][layer_idx] = segs
+         return layer_entries
+ 
+     def _assemble_layer_kv_cache_cached(
+@@ -907,6 +1214,15 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
+         skip_text_stream: bool = False,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+ 
++        if (_STEER.get("kv_mode") is None and kv_cache_mode == "reuse" and ref_video_latent is not None and hidden_states.shape[0] == 1
++                and _steer_cfg() is not None and (_STEER.get("kv") or {}).get("kvedit")):
++            _kw = dict(hidden_states=hidden_states, timestep=timestep, encoder_hidden_states=encoder_hidden_states, ref_video_latent=ref_video_latent,
++                       current_temporal_ids=current_temporal_ids, cached_temporal_ids=cached_temporal_ids, kv_cache_mode=kv_cache_mode, kv_cache_scope=kv_cache_scope,
++                       kv_cache_chunk_id=kv_cache_chunk_id, kv_cache_selected_chunk_ids=kv_cache_selected_chunk_ids, kv_cache_pre_rope=kv_cache_pre_rope,
++                       self_attn_input_mode=self_attn_input_mode, skip_text_stream=skip_text_stream)
++            _r = self._kvedit_forward(_kw)
++            if _r is not None: return _r
++
+         self._ensure_kv_cache_state()
+         self.configure_inference_kv_cache(
+             scope=kv_cache_scope,
+@@ -941,6 +1257,9 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
+             spatial_shape=(current_patch_shape[1], current_patch_shape[2]),
+         )
+ 
++        _STEER["patch"] = tuple(int(x) for x in current_patch_shape)
++        _STEER["nq_noisy"] = int(current_seq_len)
++        _STEER["nsrc"] = 0
+         latent_segments = [hidden_tokens]
+         rotary_segments = [current_rotary]
+         source_id_segments = [current_source_id]
+@@ -957,8 +1276,19 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
+                     f"{ref_video_patch_shape[1:]} != {current_patch_shape[1:]}."
+                 )
+             ref_video_tokens = self.img_in(ref_video_latent).flatten(2).transpose(1, 2)
++            # === 外部实验旋钮(环境变量控制, 默认 1.0 = 原始行为逐位不变) ===
++            # ⚠️ 这里的 ref_video_latent 是**驱动视频**(被编辑的源视频, 通路 A,
++            # SOURCE_ID_EDIT_CONDITION), **不是**用户上传的身份参考图(那个走
++            # pipeline._prefill_static_reference_kv_cache, 通路 B)。
++            # 复测结论(train/dit/joy_refsim.py): 放大这里确实让 sim_ref 单调上升
++            # (×1→0.52, ×4→0.70), 但输出背景带 L1 vs 驱动同时从 4.9 崩到 62 ——
++            # 模型在高缩放下放弃驱动视频退化成自由生成, "身份提升"是伪的。
++            # 保留此旋钮仅作对照; 身份 adapter 的作用点在通路 B, 不在这里。
++            _rs = float(os.environ.get("JOY_REF_SCALE", "1.0"))
++            if _rs != 1.0:
++                ref_video_tokens = ref_video_tokens * _rs
+             video_frame_ids = self._get_token_frame_ids(ref_video_patch_shape, device, temporal_ids=temporal_ids)
+-            latent_segments.append(ref_video_tokens)
++            latent_segments.append(ref_video_tokens); _STEER["nsrc"] = int(ref_video_tokens.shape[1])   # SaaS: 源视频 token 紧跟噪声 token
+             rotary_segments.append(self.get_rotary_pos_embed_from_ids(
+                 frame_ids=video_frame_ids,
+                 spatial_shape=(ref_video_patch_shape[1], ref_video_patch_shape[2]),
+@@ -969,6 +1299,8 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
+ 
+         img = torch.cat(latent_segments, dim=1)
+         visual_source_id = torch.cat(source_id_segments, dim=0).unsqueeze(0)
++        if VISUAL_SOURCE_ID_HOOK is not None:
++            VISUAL_SOURCE_ID_HOOK(visual_source_id)
+         current_indices = torch.arange(current_seq_len, device=device).unsqueeze(0)
+         vis_freqs_cis = (
+             torch.cat([rotary[0] for rotary in rotary_segments], dim=0).unsqueeze(0),
+@@ -988,6 +1320,11 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
+         vis_freqs_cis = (new_cos, new_sin)
+ 
+         vec, txt = self.condition_embedder(timestep, encoder_hidden_states)
++        try:
++            _STEER["t"] = float(timestep.flatten()[0])
++            if os.environ.get("STEER_TDEBUG"): print(f"[steer] timestep={_STEER['t']:.4f}", flush=True)
++        except Exception:
++            pass
+         vec = vec.unflatten(-1, (NUM_MODULATION_CHUNKS, -1))
+ 
+         use_memo = bool(kv_cache_pre_rope and
+@@ -1068,6 +1405,39 @@ class Transformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin):
+ 
+         return (img, txt)
+ 
++    def _kvedit_forward(self, kw):
++        """KV-Edit (rebuttal 11-09, 同 tools/imgedit/qwen_steer._kv_forward): 一次去噪调用 = 源视频前向 (噪声 token 全换 z_σ, 缓存背景 K/V) + 编辑前向
++        (背景噪声 token 换 z_σ, 背景 K/V 用缓存)。z_σ = (1−σ)·src + σ·ε, src = 本块源视频 latent (ref_video_latent, 通路 A), ε = 本块首步噪声。
++        背景复位: 背景位置的输出速度改成 ε − src, Euler 步 x + (σ'−σ)(ε − src) 恰落在 z_σ' (末步 σ'=0 即源视频 latent), 等价于 scheduler 每步复位背景。
++        只在去噪调用 (kv_cache_mode=reuse) 生效; 存 clean KV 的调用 (store/reuse_store) 不动。返回 None = 条件不满足, 走原路径。"""
++        hs = kw["hidden_states"]; ref = kw["ref_video_latent"]
++        if tuple(ref.shape) != tuple(hs.shape):
++            if not _STEER.get("_kvwarn"): _STEER["_kvwarn"] = 1; print(f"[steer] kvedit OFF: ref_video_latent {tuple(ref.shape)} != hidden {tuple(hs.shape)}", flush=True)
++            return None
++        pt, ph, pw = tuple(self.patch_size); T, H, W = hs.shape[2], hs.shape[3], hs.shape[4]; h, w = H // ph, W // pw
++        m = _steer_query_mask(h, w, hs.device)
++        if m is None or m.numel() != h * w:
++            if not _STEER.get("_kvwarn"): _STEER["_kvwarn"] = 1; print(f"[steer] kvedit OFF: no head mask for grid ({h},{w})", flush=True)
++            return None
++        t = float(kw["timestep"].flatten()[0]); sig = t / 1000.0 if t > 1.5 else t
++        lt = _STEER.get("kv_lastt")
++        if lt is None or t > lt or _STEER.get("kv_src") is None or _STEER["kv_src"].shape != ref.shape:   # 新块 (时间步回升) / 新 clip: 当前噪声 latent 即 ε
++            _STEER["kv_eps"] = hs.detach().clone(); _STEER["kv_src"] = ref.detach().clone(); _STEER["kv_ncap"] = _STEER.get("kv_ncap", 0) + 1
++            if _STEER["kv_ncap"] <= 3: print(f"[steer] kvedit: eps/src captured at sigma={sig:.4f}, bg tokens {int((~m).sum())}/{h * w} per frame, latent {tuple(hs.shape)}", flush=True)
++        _STEER["kv_lastt"] = t
++        bg = (~m).view(h, w).repeat_interleave(ph, 0).repeat_interleave(pw, 1)[None, None, None].expand_as(hs)
++        _STEER["kv_bgt"] = (~m).repeat(T // pt).nonzero(as_tuple=True)[0]
++        eps, src = _STEER["kv_eps"], _STEER["kv_src"]
++        z = ((1 - sig) * src.float() + sig * eps.float()).to(hs.dtype)
++        _STEER["kv_mode"] = "rec"; _STEER["kv_cache"] = {}
++        try: self.forward(**dict(kw, hidden_states=z))
++        finally: _STEER["kv_mode"] = None
++        _STEER["kv_mode"] = "rep"
++        try: img, txt = self.forward(**dict(kw, hidden_states=torch.where(bg, z, hs)))
++        finally: _STEER["kv_mode"] = None; _STEER["kv_cache"] = {}
++        img = torch.where(bg, (eps.float() - src.float()).to(img.dtype), img)
++        return (img, txt)
++
+     def unpatchify(self, x, t, h, w):
+         c = self.out_channels
+         pt, ph, pw = self.patch_size
+diff --git a/dl_weights.py b/dl_weights.py
+new file mode 100644
+index 0000000..c5f5d0e
+--- /dev/null
++++ b/dl_weights.py
+@@ -0,0 +1,25 @@
++import os, time
++from huggingface_hub import snapshot_download
++
++ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deploy", "deps", "checkpoints")
++
++JOBS = [
++    # revisions pinned to the snapshots used in the RefGAP paper
++    ("jdopensource/JoyAI-Video-Edit", "JoyAI-Video-Edit", "e14d9ac50d4ad8e9f91b655bfab270c02a43923b",
++     ["dit/joyai_video_edit_dit_0811.pth", "vae/*", "config.json", "meta.yaml"]),
++    ("XiaomiMiMo/MiMo-VL-7B-RL-2508", "MiMo-VL-7B-RL-2508", "4bfb270765825d2fa059011deb4c96fdd579be6f",
++     ["*.json", "*.txt", "*.safetensors"]),
++]
++
++for repo, sub, rev, pats in JOBS:
++    t0 = time.time()
++    print(f"[dl] {repo} -> {sub} patterns={pats}", flush=True)
++    p = snapshot_download(
++        repo_id=repo, repo_type="model", revision=rev,
++        local_dir=os.path.join(ROOT, sub),
++        allow_patterns=pats,
++        max_workers=8,
++    )
++    print(f"[dl] DONE {repo} in {time.time()-t0:.1f}s -> {p}", flush=True)
++
++print("ALL_DONE", flush=True)
+diff --git a/setup_env.sh b/setup_env.sh
+new file mode 100644
+index 0000000..7b59a9d
+--- /dev/null
++++ b/setup_env.sh
+@@ -0,0 +1,33 @@
++#!/bin/bash
++# Build the JoyAI-Video-Edit env for A100 (sm_80): bf16 path, no FP8 GEMM, no SageAttention.
++#   ENV_PREFIX=/path/to/conda_envs/joyai bash setup_env.sh
++set -x
++REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++ENV_PREFIX=${ENV_PREFIX:-$REPO/.conda_env}
++CUDA_ARCHS=${CUDA_ARCHS:-80}          # 80 = A100, 90 = H100
++
++eval "$(conda shell.bash hook)"
++conda create -y -p "$ENV_PREFIX" python=3.10 || exit 1
++conda activate "$ENV_PREFIX" || exit 1
++python -m pip install --upgrade pip setuptools wheel || exit 1
++
++# base deps (torch 2.9.1+cu128 has sm_80 kernels)
++python -m pip install -r "$REPO/deploy/requirements.txt" || exit 1
++python -m pip install websockets || exit 1
++
++# nvcc 12.8 + CUDA headers inside the env (must match torch cu128)
++conda install -y -c nvidia -c conda-forge cuda-nvcc=12.8 cuda-cudart-dev=12.8 libcublas-dev libcusparse-dev libcusolver-dev || exit 1
++
++# joyomni_ops: light build (no FP8 GEMM / no cutlass)
++cd "$REPO"
++export CUDA_HOME="$ENV_PREFIX"
++JOYOMNI_OPS_NO_FP8=1 JOYOMNI_OPS_CUDA_ARCHS=$CUDA_ARCHS MAX_JOBS=16 \
++  python -m pip install --no-build-isolation ./deploy/joyomni_ops || exit 1
++
++python - <<'PY'
++import torch, cv2, av, transformers, diffusers, websockets
++print("torch", torch.__version__, "| cuda", torch.version.cuda)
++print("cv2", cv2.__version__, "| transformers", transformers.__version__, "| diffusers", diffusers.__version__)
++import joyomni_ops; print("joyomni_ops OK | has_fp8 =", joyomni_ops.has_fp8())
++PY
++echo "SETUP_ALL_DONE"
